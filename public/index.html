@@ -1,0 +1,89 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NEXA Rewards — Admin</title><link rel="stylesheet" href="/admin.css"></head>
+<body>
+<header><div><h1>NEXA Rewards</h1><p>Painel administrativo • saque 100% manual • níveis com aprovação manual • recompensa só com orçamento reservado</p></div>
+<button id="logout" class="ghost hidden">Sair</button></header>
+<main>
+<section id="login" class="card narrow"><h2>Entrar</h2><p>Senha definida em <code>ADMIN_PASSWORD</code>.</p>
+<input id="password" type="password" placeholder="Senha do admin" autocomplete="current-password">
+<button id="loginBtn">Entrar</button><p id="loginError" class="error"></p></section>
+<div id="app" class="hidden">
+<section class="grid" id="stats"></section>
+<nav class="card nav">
+<a href="#config">Configuração</a><a href="#levels">Aprovação de níveis</a><a href="#withdrawalsCard">Saques</a>
+<a href="#usersCard">Usuários</a><a href="#storeCard">Loja</a><a href="#ordersCard">Pedidos</a>
+<a href="#missionsCard">Missões/Campanhas</a><a href="#fraudCard">Antifraude</a><a href="#auditCard">Auditoria</a>
+</nav>
+<section class="card" id="config"><h2>Configuração da campanha</h2>
+<div class="formgrid">
+<label>Recompensa Bronze (centavos)<input id="reward_cents" type="number" min="0"></label>
+<label>Orçamento reservado (centavos)<input id="campaign_budget_cents" type="number" min="0"></label>
+<label>Saque mínimo (centavos)<input id="min_withdraw_cents" type="number" min="0"></label>
+<label>Teto por saque (centavos)<input id="max_withdraw_cents" type="number" min="0"></label>
+<label>Teto lançamento promo (centavos)<input id="max_credit_entry_cents" type="number" min="0"></label>
+<label>Cashback %<input id="cashback_percent" type="number" min="0" max="100"></label>
+<label>Orçamento cashback (centavos)<input id="cashback_budget_cents" type="number" min="0"></label>
+<label>Retenção (horas)<input id="retention_hours" type="number" min="0"></label>
+<label>Canal oficial<input id="channel_id" placeholder="@SeuCanal"></label>
+<label>Suporte<input id="support_username" placeholder="@suporte"></label>
+</div><button id="saveSettings">Salvar e liberar pendências com orçamento</button>
+<p class="note">Depósitos ficam separados e não financiam recompensas. Sem taxa para liberar saque. Níveis: Bronze R$0,50 • Prata R$1,00 • Ouro R$1,50 • Diamante R$2,00 • Elite R$2,50 — evolução sempre manual.</p></section>
+
+<section class="card" id="levels"><h2>Aprovação de níveis</h2><div class="tablewrap"><table id="levelRequests"></table></div></section>
+
+<section class="card" id="withdrawalsCard"><h2>Saques — análise manual obrigatória</h2>
+<p class="note">“Aprovar e Pagar” aprova e só inicia payout se o Mercado Pago Payouts estiver realmente habilitado/configurado. Sem isso, fica aprovado aguardando pagamento manual — nunca é marcado pago sem confirmação.</p>
+<div class="tablewrap"><table id="withdrawals"></table></div></section>
+
+<section class="card" id="usersCard"><h2>Usuários</h2><input id="search" placeholder="Buscar nome, @usuário, Telegram ID ou final do CPF">
+<div class="tablewrap"><table id="users"></table></div>
+<div id="profileBox"></div></section>
+
+<section class="card"><h2>Indicações recentes</h2><div class="tablewrap"><table id="referrals"></table></div></section>
+
+<section class="card" id="storeCard"><h2>Loja — categorias, produtos e cupons</h2>
+<div class="formgrid">
+<label>Nova categoria<input id="cat_name" placeholder="Ex.: Cursos"></label>
+</div><button id="addCategory">Adicionar categoria</button>
+<h3>Produto</h3><div class="formgrid">
+<label>Nome<input id="prod_name"></label>
+<label>Preço (centavos)<input id="prod_price" type="number" min="0"></label>
+<label>Estoque<input id="prod_stock" type="number" min="0" value="0"></label>
+<label>Tipo<select id="prod_kind"><option value="physical">Físico</option><option value="digital">Digital</option></select></label>
+<label>Categoria ID<input id="prod_category" type="number" min="0"></label>
+<label>Descrição<input id="prod_desc"></label>
+<label>Imagem URL<input id="prod_image"></label>
+<label>Conteúdo digital<input id="prod_digital"></label>
+</div><button id="addProduct">Salvar produto</button>
+<div class="tablewrap"><table id="products"></table></div>
+<h3>Cupom</h3><div class="formgrid">
+<label>Código<input id="coupon_code"></label>
+<label>% desconto<input id="coupon_percent" type="number" min="0" max="100" value="0"></label>
+<label>Desconto fixo (centavos)<input id="coupon_cents" type="number" min="0" value="0"></label>
+<label>Máx. usos<input id="coupon_max" type="number" min="0"></label>
+</div><button id="addCoupon">Salvar cupom</button>
+<div class="tablewrap"><table id="coupons"></table></div></section>
+
+<section class="card" id="ordersCard"><h2>Pedidos</h2><div class="tablewrap"><table id="orders"></table></div></section>
+
+<section class="card" id="missionsCard"><h2>Missões e campanhas</h2>
+<div class="formgrid">
+<label>Título da missão<input id="mission_title"></label>
+<label>Recompensa promo (centavos, máx. R$25)<input id="mission_reward" type="number" min="0" value="0"></label>
+<label>Meta (quantidade)<input id="mission_target" type="number" min="1" value="1"></label>
+<label>Tipo de meta<select id="mission_goal"><option value="referrals">Indicações válidas</option><option value="orders">Pedidos pagos</option><option value="coupons">Cupons usados</option></select></label>
+<label>Período<select id="mission_period"><option value="daily">Diária</option><option value="weekly">Semanal</option><option value="monthly">Mensal</option><option value="special">Especial</option></select></label>
+</div><button id="addMission">Salvar missão</button>
+<div class="tablewrap"><table id="missions"></table></div>
+<h3>Campanha</h3><div class="formgrid">
+<label>Título<input id="campaign_title"></label>
+<label>Orçamento (centavos)<input id="campaign_budget" type="number" min="0" value="0"></label>
+<label>Descrição<input id="campaign_desc"></label>
+</div><button id="addCampaign">Salvar campanha</button>
+<div class="tablewrap"><table id="campaigns"></table></div></section>
+
+<section class="card" id="fraudCard"><h2>Antifraude</h2><div class="tablewrap"><table id="fraud"></table></div></section>
+<section class="card" id="auditCard"><h2>Auditoria e notificações</h2>
+<div class="tablewrap"><table id="audit"></table></div>
+<h3>Notificações</h3><div class="tablewrap"><table id="notifications"></table></div></section>
+</div></main><script src="/admin.js"></script></body></html>

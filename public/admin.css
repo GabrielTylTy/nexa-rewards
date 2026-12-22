@@ -1,0 +1,16 @@
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1020;color:#eef2ff}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:24px clamp(16px,4vw,44px);background:linear-gradient(120deg,#172554,#065f46)}
+h1{margin:0;font-size:clamp(24px,4vw,38px)}header p{opacity:.85}main{padding:22px clamp(14px,4vw,44px);max-width:1400px;margin:auto}
+.card{background:#131a30;border:1px solid #263154;border-radius:18px;padding:20px;margin:18px 0;box-shadow:0 12px 35px #0005}
+.narrow{max-width:440px;margin:40px auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
+.stat{background:#131a30;border:1px solid #263154;border-radius:16px;padding:18px}.stat b{display:block;font-size:26px;margin-top:6px}.stat span{opacity:.75}
+input{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0b1020;color:#fff;margin:6px 0 12px}
+button{border:0;border-radius:10px;padding:11px 16px;background:#22c55e;color:#04130a;font-weight:700;cursor:pointer;margin:3px}
+button.secondary{background:#334155;color:#fff}button.danger{background:#ef4444;color:#fff}button.ghost{background:#ffffff22;color:#fff}
+.formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}label{font-size:14px;opacity:.92}
+.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:760px}th,td{text-align:left;padding:10px;border-bottom:1px solid #263154;vertical-align:top}
+.hidden{display:none!important}.error{color:#fca5a5}.note{opacity:.78}.badge{padding:3px 8px;border-radius:999px;background:#334155;font-size:12px}
+@media(max-width:640px){header{align-items:flex-start;flex-direction:column}button{padding:10px 12px}}
+.nav{display:flex;flex-wrap:wrap;gap:14px}.nav a{color:#7dd3fc;text-decoration:none;font-weight:600}
+select{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0b1020;color:#fff;margin:6px 0 12px}
+.pre{overflow:auto;background:#0b1020;border:1px solid #263154;border-radius:12px;padding:14px;font-size:12px}
