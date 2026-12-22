@@ -1,0 +1,16 @@
+{
+  "description": "Plataforma Telegram de indicações, níveis, loja, missões e Mercado Pago com saque manual",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "name": "indique-e-ganhe-telegram",
+  "private": true,
+  "scripts": {
+    "bot": "node src/bot-only.js",
+    "check": "node --check src/server.js && node --check src/domain.js && node --check src/telegram.js && node --check src/mercadopago.js && node --check src/db.js && node --check src/env.js && node --check src/bot-only.js && node --check public/admin.js",
+    "start": "node src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "type": "commonjs",
+  "version": "2.0.0"
+}

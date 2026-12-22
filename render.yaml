@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: nexa-rewards
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # Segredos: preencher só no painel do Render (sync: false), nunca no código/chat.
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_USERNAME
+        value: NexaRewardsBrasilBot
+      - key: TELEGRAM_CHANNEL_ID
+        sync: false
+      - key: SUPPORT_USERNAME
+        sync: false
+      - key: MP_ACCESS_TOKEN
+        sync: false
+      - key: MP_WEBHOOK_SECRET
+        sync: false
+      - key: MP_ENVIRONMENT
+        value: test
+      - key: MP_PAYOUTS_ENABLED
+        value: "false"
+      # Regras finais da NEXA (valores em centavos). Orçamento 0 = nenhuma
+      # recompensa é creditada até o dono reservar orçamento no painel.
+      - key: REWARD_CENTS
+        value: "50"
+      - key: CAMPAIGN_BUDGET_CENTS
+        value: "0"
+      - key: MIN_WITHDRAW_CENTS
+        value: "250"
+      - key: MAX_WITHDRAW_CENTS
+        value: "2000"
+      - key: INITIAL_WITHDRAWAL_REFERRALS
+        value: "5"
+      - key: RETENTION_HOURS
+        value: "24"

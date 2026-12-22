@@ -1,0 +1,8 @@
+.env
+.admin-password
+run.sh
+*.log
+.*.pid
+data/*.sqlite
+data/*.sqlite-*
+node_modules/
