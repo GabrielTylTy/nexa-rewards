@@ -37,7 +37,8 @@ class TelegramBot {
       [{ text: '🏦 Solicitar saque', callback_data: 'withdraw' }, { text: '🧾 Histórico', callback_data: 'history' }],
       [{ text: '🏆 Ranking', callback_data: 'ranking' }, { text: '🎯 Missões', callback_data: 'missions' }],
       [{ text: '⭐ Meu nível', callback_data: 'level' }, { text: '✅ Verificar conta', callback_data: 'verify' }],
-      [{ text: '📢 Confirmar canal', callback_data: 'check_channel' }, { text: '💳 Depósito', callback_data: 'deposit' }],
+      [{ text: '👥 Entrar no grupo', url: this.groupLink() }, { text: '✅ Confirmar grupo', callback_data: 'check_group' }],
+      [{ text: '💳 Depósito', callback_data: 'deposit' }],
       [{ text: '🆘 Suporte', callback_data: 'support' }]
     ]};
   }
@@ -52,12 +53,27 @@ class TelegramBot {
     const p = this.domain.profile(userId), w = p.wallet;
     return `💼 <b>Minha carteira</b>\nNível: <b>${p.level.current}</b> (${brl(p.level.reward_cents)}/indicação válida)\nDisponível p/ saque: <b>${brl(w.available_cents)}</b>\nPendente: ${brl(w.pending_cents)}\nEm análise/bloqueado: ${brl(w.blocked_cents)}\nPromocional (não sacável): ${brl(w.promo_cents || 0)}\nCashback (não sacável): ${brl(w.cashback_cents || 0)}\nCrédito loja: ${brl(w.store_credit_cents || 0)}\nDepósitos (saldo separado): ${brl(w.deposit_cents)}\n\nIndicações: ${p.referrals.total || 0} (${p.referrals.valid || 0} válidas)\nTotal em recompensas: ${brl(w.total_rewards_cents)}\nTotal sacado: ${brl(w.total_withdrawn_cents)}`;
   }
+  groupLink() { return this.domain.setting('group_link') || this.env.TELEGRAM_GROUP_LINK || 'https://t.me/+d72JYSgXOWpiNGZh'; }
+  async isGroupMember(user) {
+    const group = this.domain.setting('group_id') || this.env.TELEGRAM_GROUP_ID;
+    if (!group) return false;
+    const member = await this.api('getChatMember', { chat_id: group, user_id: Number(user.telegram_id) });
+    return ['creator','administrator','member','restricted'].includes(member.status);
+  }
   inviteLink(user) { return `https://t.me/${this.username}?start=${user.referral_code}`; }
 
   async handleUpdate(update) {
+    if (update.my_chat_member?.chat && ['group','supergroup'].includes(update.my_chat_member.chat.type)) {
+      this.domain.updateSettings({ group_id: String(update.my_chat_member.chat.id), group_link: this.groupLink() });
+      return;
+    }
     if (update.callback_query) return this.handleCallback(update.callback_query);
     const msg = update.message;
     if (!msg?.from || !msg.chat) return;
+    if (['group','supergroup'].includes(msg.chat.type)) {
+      this.domain.updateSettings({ group_id: String(msg.chat.id), group_link: this.groupLink() });
+      if (!String(msg.text || '').startsWith('/start')) return;
+    }
     const text = String(msg.text || '').trim();
     const startCode = text.startsWith('/start') ? text.split(/\s+/)[1] : null;
     const { user, created } = this.domain.registerUser({
@@ -66,7 +82,7 @@ class TelegramBot {
     const state = this.states.get(String(msg.from.id));
     if (state && !text.startsWith('/')) return this.handleState(msg, user, state, text);
     if (text.startsWith('/start') || text === '/menu') {
-      await this.send(msg.chat.id, `Olá, ${msg.from.first_name || 'bem-vindo(a)'}! 👋\n<b>NEXA Rewards</b>: convide pessoas para o canal oficial e acompanhe tudo por aqui.\n\n${TERMS}`, { reply_markup: this.menu() });
+      await this.send(msg.chat.id, `Olá, ${msg.from.first_name || 'bem-vindo(a)'}! 👋\n<b>NEXA Rewards</b>: convide pessoas e entre no grupo oficial e acompanhe tudo por aqui.\n\n${TERMS}`, { reply_markup: this.menu() });
       if (created && user.referred_by) await this.checkChannel(msg.chat.id, user);
       return;
     }
@@ -87,6 +103,7 @@ class TelegramBot {
         return this.send(msg.chat.id, `✅ Conta verificada. CPF final ${r.cpf_last4}, Pix do tipo ${r.pix_key_type}.`, { reply_markup: this.menu() });
       }
       if (state.step === 'withdraw_amount') {
+        if (!(await this.isGroupMember(user).catch(() => false))) throw new Error('Para sacar, entre no grupo oficial e toque em Confirmar grupo.');
         const amount = Math.round(Number(text.replace(/\./g, '').replace(',', '.')) * 100);
         const w = this.domain.requestWithdrawal(user.id, amount);
         this.states.delete(key);
@@ -172,9 +189,15 @@ class TelegramBot {
       this.states.set(String(from.id), { step: 'verify_cpf' });
       return this.send(chatId, 'Envie seu CPF (somente para verificação antifraude e saque).');
     }
+    if (action === 'check_group') {
+      const ok = await this.isGroupMember(user).catch(() => false);
+      return this.send(chatId, ok ? '✅ Grupo confirmado. Você já pode solicitar saque quando tiver saldo.' : 'Você ainda não está no grupo oficial ou o bot ainda não foi adicionado como administrador. Entre pelo botão Entrar no grupo e confirme de novo.', { reply_markup: this.menu() });
+    }
     if (action === 'withdraw') {
+      const ok = await this.isGroupMember(user).catch(() => false);
+      if (!ok) return this.send(chatId, 'Para sacar, é obrigatório estar no grupo oficial. Toque em Entrar no grupo, entre e depois em Confirmar grupo.', { reply_markup: this.menu() });
       this.states.set(String(from.id), { step: 'withdraw_amount' });
-      return this.send(chatId, `Digite o valor do saque em reais. Mínimo: ${brl(this.domain.settingInt('min_withdraw_cents'))}. Aprovação sempre manual, sem taxa para liberar.`);
+      return this.send(chatId, 'Digite o valor do saque em reais. Limite: R$ 2,50 por saque, com liberação manual do administrador.');
     }
     if (action === 'deposit') {
       this.states.set(String(from.id), { step: 'deposit_amount' });
@@ -252,7 +275,7 @@ class TelegramBot {
     console.log('[telegram] polling iniciado');
     while (this.running) {
       try {
-        const updates = await this.api('getUpdates', { offset: this.offset, timeout: 25, allowed_updates: ['message','callback_query'] });
+        const updates = await this.api('getUpdates', { offset: this.offset, timeout: 25, allowed_updates: ['message','callback_query','my_chat_member'] });
         for (const u of updates) { this.offset = u.update_id + 1; await this.handleUpdate(u); }
       } catch (e) {
         console.error('[telegram]', e.message);

@@ -4,7 +4,7 @@ const { tx } = require('./db');
 
 const DEFAULTS = {
   reward_cents: '50', campaign_budget_cents: '0',
-  min_withdraw_cents: '250', max_withdraw_cents: '2000',
+  min_withdraw_cents: '250', max_withdraw_cents: '250',
   initial_withdrawal_referrals: '5', retention_hours: '24',
   max_credit_entry_cents: '2500', cashback_percent: '0', cashback_budget_cents: '0',
   channel_id: '', support_username: ''
@@ -54,7 +54,7 @@ class Domain {
   settingInt(k) { return Number.parseInt(this.setting(k), 10) || 0; }
   settings() { return Object.fromEntries(this.db.prepare('SELECT key,value FROM settings').all().map(r => [r.key, r.value])); }
   updateSettings(patch) {
-    const allowed = ['reward_cents','campaign_budget_cents','min_withdraw_cents','max_withdraw_cents','initial_withdrawal_referrals','retention_hours','max_credit_entry_cents','cashback_percent','cashback_budget_cents','channel_id','support_username'];
+    const allowed = ['reward_cents','campaign_budget_cents','min_withdraw_cents','max_withdraw_cents','initial_withdrawal_referrals','retention_hours','max_credit_entry_cents','cashback_percent','cashback_budget_cents','channel_id','group_id','group_link','support_username'];
     return tx(this.db, () => {
       for (const k of allowed) if (patch[k] !== undefined) {
         let v = String(patch[k]).trim();
