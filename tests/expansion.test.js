@@ -113,7 +113,7 @@ test('menu principal exato, depósito dentro da carteira e sem loja', () => {
   const { domain } = setup();
   const bot = new TelegramBot({ domain, mp: { configured: false }, env: {} });
   const labels = bot.menu().inline_keyboard.flat().map(b => b.text.replace(/^\S+\s/, ''));
-  assert.deepEqual(labels, ['Meu perfil','Minhas indicações','Minha carteira','Sacar dinheiro','Meu nível','Missões','Ranking','Histórico financeiro','Grupo oficial','Suporte']);
+  assert.deepEqual(labels, ['Meu perfil','Minhas indicações','Minha carteira','Depósito','Sacar dinheiro','Meu nível','Missões','Ranking','Histórico financeiro','Grupo oficial','Suporte']);
 });
 
 test('missões/campanhas configuráveis e ranking por período', () => {
