@@ -1,0 +1,135 @@
+'use strict';
+const https = require('node:https');
+
+/**
+ * Envio Pix Efí (saque automático após aprovação manual no painel).
+ * OAuth client_credentials + mTLS (certificado PEM em base64 via env) em
+ * todas as requisições, inclusive na de token. PUT /v2/gn/pix/{idEnvio} é
+ * idempotente: idEnvio determinístico por saque, retry nunca paga 2x.
+ * Só tenta com EFI_PAYOUTS_ENABLED=true; sem isso/erro, saque fica manual.
+ */
+class EfiService {
+  constructor(env = process.env, transport = null) {
+    this.clientId = env.EFI_CLIENT_ID || '';
+    this.clientSecret = env.EFI_CLIENT_SECRET || '';
+    this.certPemB64 = env.EFI_CERT_PEM || '';
+    this.payerKey = String(env.EFI_PAYER_PIX_KEY || '').trim();
+    this.environment = env.EFI_ENVIRONMENT || 'production';
+    this.payoutsEnabled = String(env.EFI_PAYOUTS_ENABLED || 'false') === 'true';
+    this.base = this.environment === 'homologation' || this.environment === 'sandbox'
+      ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
+    this.transport = transport; // injetável p/ testes: (url, opts) => {status, data}
+    this._agent = null;
+    this._token = null; // {value, expiresAt}
+  }
+  get configured() { return Boolean(this.clientId && this.clientSecret && this.certPemB64 && this.payerKey); }
+
+  agent() {
+    if (this._agent) return this._agent;
+    let pem;
+    try { pem = Buffer.from(this.certPemB64, 'base64').toString('utf8'); } catch { pem = ''; }
+    const certs = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+    const key = (pem.match(/-----BEGIN (?:RSA |EC )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC )?PRIVATE KEY-----/) || [])[0];
+    if (!certs.length || !key) {
+      throw Object.assign(new Error('EFI_CERT_PEM inválido (esperado PEM com certificado + chave privada, em base64); saque permanece para pagamento manual.'),
+        { code: 'EFI_CERT_INVALID' });
+    }
+    this._agent = new https.Agent({ cert: certs.join('\n'), key, keepAlive: true, timeout: 15000 });
+    return this._agent;
+  }
+
+  async request(pathname, { method = 'GET', headers = {}, body = null } = {}) {
+    const url = this.base + pathname;
+    if (this.transport) return this.transport(url, { method, headers, body, agent: this.agent() });
+    return new Promise((resolve, reject) => {
+      const req = https.request(url, { method, agent: this.agent(), timeout: 15000,
+        headers: { 'Content-Type': 'application/json', ...headers } }, res => {
+        let raw = '';
+        res.on('data', c => { raw += c; if (raw.length > 1048576) req.destroy(new Error('Resposta Efí muito grande')); });
+        res.on('end', () => { let data = {}; try { data = raw ? JSON.parse(raw) : {}; } catch {}
+          resolve({ status: res.statusCode, data }); });
+      });
+      req.on('timeout', () => req.destroy(new Error('Timeout na Efí')));
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+
+  async accessToken() {
+    if (this._token && this._token.expiresAt > Date.now() + 30000) return this._token.value;
+    const basic = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString('base64');
+    const { status, data } = await this.request('/oauth/token', {
+      method: 'POST', headers: { Authorization: `Basic ${basic}` },
+      body: JSON.stringify({ grant_type: 'client_credentials' })
+    });
+    if (status >= 300 || !data.access_token) {
+      throw Object.assign(new Error(`Efí recusou a autenticação OAuth (HTTP ${status}); confira EFI_CLIENT_ID/SECRET, certificado e escopo pix.send. Saque permanece aprovado para pagamento manual.`),
+        { code: 'EFI_AUTH_FAILED', status });
+    }
+    this._token = { value: data.access_token, expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000 };
+    return this._token.value;
+  }
+
+  /** idEnvio determinístico (idempotência): mesmo saque = mesmo idEnvio. */
+  static idEnvio(withdrawalId) { return `nexa${String(withdrawalId).padStart(20, '0')}`; }
+
+  async createPayout(withdrawal = null) {
+    if (!this.payoutsEnabled || !this.configured) {
+      throw Object.assign(new Error('Envio Pix Efí não habilitado/configurado (EFI_PAYOUTS_ENABLED, credenciais, certificado e EFI_PAYER_PIX_KEY); saque permanece para pagamento manual após aprovação.'),
+        { code: 'EFI_NOT_ENABLED' });
+    }
+    const w = withdrawal || {};
+    const cpf = String(w.pix_key || '').replace(/\D/g, '');
+    const netCents = Number(w.net_amount_cents ?? w.amount_cents);
+    if (!w.id || String(w.pix_key_type || 'cpf').toLowerCase() !== 'cpf' || cpf.length !== 11 || !Number.isInteger(netCents) || netCents <= 0) {
+      throw Object.assign(new Error('Saque sem chave Pix CPF válida ou valor líquido; permanece para pagamento manual.'), { code: 'PAYOUT_INVALID_WITHDRAWAL' });
+    }
+    const idEnvio = EfiService.idEnvio(w.id);
+    const body = JSON.stringify({
+      valor: (netCents / 100).toFixed(2),
+      pagador: { chave: this.payerKey, infoPagador: `Saque NEXA Rewards #${w.id}` },
+      favorecido: { chave: cpf }
+    });
+    let res;
+    try {
+      const token = await this.accessToken();
+      res = await this.request(`/v2/gn/pix/${idEnvio}`, {
+        method: 'PUT', headers: { Authorization: `Bearer ${token}` }, body });
+      if (res.status === 401) { this._token = null; // token expirado/revogado: 1 retry com token novo
+        const t2 = await this.accessToken();
+        res = await this.request(`/v2/gn/pix/${idEnvio}`, { method: 'PUT', headers: { Authorization: `Bearer ${t2}` }, body });
+      }
+    } catch (e) {
+      if (e.code) throw e;
+      // Falha de rede/5xx pode ter processado: NÃO gerar novo idEnvio. O saque
+      // fica manual e um novo "Aprovar e Pagar" repete o mesmo idEnvio.
+      throw Object.assign(new Error(`Envio Pix Efí não confirmado (${e.message}); saque permanece aprovado para pagamento manual e nova tentativa usa o mesmo idEnvio.`),
+        { code: 'EFI_REQUEST_FAILED' });
+    }
+    if (res.status >= 300) {
+      const detail = res.data?.mensagem || res.data?.message || res.data?.nome || '';
+      throw Object.assign(new Error(`Efí recusou o envio Pix (HTTP ${res.status}${detail ? `: ${detail}` : ''}); saque permanece aprovado para pagamento manual.`),
+        { code: 'EFI_PAYOUT_REJECTED', status: res.status });
+    }
+    let data = res.data || {};
+    let status = mapStatus(data.status);
+    // EM_PROCESSAMENTO não é pago: consulta uma vez pelo idEnvio.
+    if (status === 'processing') {
+      try {
+        const token = await this.accessToken();
+        const q = await this.request(`/v2/gn/pix/enviados/id-envio/${idEnvio}`,
+          { headers: { Authorization: `Bearer ${token}` } });
+        if (q.status < 300 && q.data?.status) { data = { ...data, ...q.data }; status = mapStatus(q.data.status); }
+      } catch { /* mantém processing; webhook/painel conferem depois */ }
+    }
+    return { id: data.e2eId || data.endToEndId || idEnvio, id_envio: idEnvio, status, raw: data };
+  }
+}
+function mapStatus(s) {
+  const v = String(s || '').toUpperCase();
+  if (v === 'REALIZADO') return 'completed';
+  if (['NAO_REALIZADO', 'NÃO_REALIZADO', 'REJEITADO', 'DEVOLVIDO'].includes(v)) return 'error';
+  return 'processing'; // EM_PROCESSAMENTO ou desconhecido: nunca marca pago
+}
+module.exports = { EfiService };

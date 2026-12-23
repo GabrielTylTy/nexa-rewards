@@ -7,12 +7,15 @@ const { loadEnv } = require('./env'); loadEnv();
 const { openDatabaseFromEnv } = require('./db');
 const { Domain } = require('./domain');
 const { MercadoPagoService, processMercadoPagoWebhook } = require('./mercadopago');
+const { EfiService } = require('./efi');
 const { TelegramBot, TERMS } = require('./telegram');
 
 function createApp(env = process.env) {
   const db = openDatabaseFromEnv(env); // DATABASE_URL=postgres:// -> Neon; senão SQLite
   const domain = new Domain(db, env);
   const mp = new MercadoPagoService(env);
+  const efi = new EfiService(env);
+  const payoutProvider = () => efi.payoutsEnabled ? efi : mp; // Efí tem prioridade p/ saque automático
   const bot = new TelegramBot({ domain, mp, env });
   domain.notifier = (telegramId, text) => bot.notify(telegramId, text);
   let syncing = false;
@@ -74,7 +77,7 @@ function createApp(env = process.env) {
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/health') {
         // Health público mínimo: sem orçamento/saldos nem detalhes internos.
         return json(res, 200, { ok: true, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
-          payouts_enabled: mp.payoutsEnabled });
+          payouts_enabled: mp.payoutsEnabled || efi.payoutsEnabled, efi_payouts_enabled: efi.payoutsEnabled });
       }
       if (req.method === 'GET' && url.pathname === '/terms') return json(res, 200, { terms: TERMS });
       if (req.method === 'POST' && url.pathname === '/webhooks/mercadopago') {
@@ -186,7 +189,7 @@ function createApp(env = process.env) {
               OR (status='payment_processing' AND (decided_at IS NULL OR decided_at<datetime('now','-2 minutes'))))`).run(w.id);
           if (!claim.changes) return json(res, 409, { error: 'Saque já está sendo processado' });
           try {
-            const payout = await mp.createPayout(w);
+            const payout = await payoutProvider().createPayout(w);
             // Só marca pago com confirmação efetiva do provedor.
             if (payout && ['approved','paid','completed'].includes(String(payout.status))) {
               w = domain.decideWithdrawal(w.id, 'mark_paid', String(payout.id || 'payout'));
@@ -197,7 +200,7 @@ function createApp(env = process.env) {
               domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
                 .run(w.id, payout.id ? String(payout.id) : null, String(payout.status), 'Payout recusado pelo provedor; aguardando pagamento manual');
               w = domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(w.id);
-              return json(res, 200, { withdrawal: w, payout: { ...payout, limitation: 'Payout recusado pelo Mercado Pago; saque permanece aprovado para pagamento manual.' } });
+              return json(res, 200, { withdrawal: w, payout: { ...payout, limitation: 'Payout recusado pelo provedor; saque permanece aprovado para pagamento manual.' } });
             }
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
               .run(w.id, payout?.id ? String(payout.id) : null, String(payout?.status || 'processing'), 'Aguardando confirmação do provedor');
@@ -233,7 +236,7 @@ function createApp(env = process.env) {
     }
   });
   server.headersTimeout = 15000; server.requestTimeout = 60000; server.keepAliveTimeout = 5000;
-  return { server, db, domain, mp, bot };
+  return { server, db, domain, mp, efi, bot };
 }
 
 if (require.main === module) {
