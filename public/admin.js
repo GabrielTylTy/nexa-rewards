@@ -57,6 +57,9 @@ async function load(force){
   }catch(e){
     if(e.status===401)showLogin();
     else if(loggedIn)setStatus('Falha ao atualizar: '+e.message);
+    // Servidor fora (ex.: 502 em deploy) não é senha errada nem login feito:
+    // avisa na tela de login em vez de deixar o formulário "aceitando tudo".
+    else{showLogin();$('loginError').textContent='Servidor indisponível no momento ('+e.message+'). Aguarde alguns segundos e tente de novo.'}
   }finally{
     loading=false;
     if(queuedLoad){queuedLoad=false;load(true)}
@@ -223,7 +226,11 @@ $('loginForm').addEventListener('submit',ev=>{
   });
 });
 $('logout').onclick=()=>withBusy($('logout'),async()=>{
-  try{await api('/api/admin/logout',{method:'POST',body:'{}'})}catch{}
+  // Se o logout falhar (ex.: 502 em deploy), a sessão continua ativa no
+  // servidor: NÃO recarrega fingindo que saiu (era isso que fazia parecer
+  // que "qualquer senha entra" — o cookie válido reabria o painel sozinho).
+  try{await api('/api/admin/logout',{method:'POST',body:'{}'})}
+  catch(e){throw new Error('Não consegui encerrar a sessão ('+e.message+'). Você continua logado; tente sair de novo em instantes.')}
   location.reload();
 });
 for(const k of SETTINGS)if($(k))$(k).addEventListener('input',()=>$(k).dataset.dirty='1');
