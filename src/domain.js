@@ -76,15 +76,16 @@ class Domain {
     if (env.TELEGRAM_GROUP_ID) this.setSettingIfAbsent('group_id', env.TELEGRAM_GROUP_ID);
     if (env.TELEGRAM_GROUP_LINK) this.setSettingIfAbsent('group_link', env.TELEGRAM_GROUP_LINK);
     if (env.TELEGRAM_GROUP_NAME) this.setSettingIfAbsent('group_name', env.TELEGRAM_GROUP_NAME);
+    this._settingsCache=null; this._settingsAt=0; this._touched=new Map();
     this.seedDefaultMissions();
   }
   setSettingIfAbsent(k, v) { this.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(k, String(v)); }
-  setting(k) { return this.db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value ?? DEFAULTS[k] ?? ''; }
+  setting(k) { if (!this._noCache) { if (!this._settingsCache || Date.now()-this._settingsAt>10000) { this._settingsCache=this.settings(); this._settingsAt=Date.now(); } return this._settingsCache[k] ?? DEFAULTS[k] ?? ''; } return this.db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value ?? DEFAULTS[k] ?? ''; }
   settingInt(k) { return Number.parseInt(this.setting(k), 10) || 0; }
   settings() { return Object.fromEntries(this.db.prepare('SELECT key,value FROM settings').all().map(r => [r.key, r.value])); }
   updateSettings(patch) {
     const allowed = ['reward_cents','campaign_budget_cents','min_withdraw_cents','max_withdraw_cents','initial_withdrawal_referrals','withdraw_fee_bps','retention_hours','max_credit_entry_cents','channel_id','group_id','group_link','group_name','support_username'];
-    return tx(this.db, () => {
+    this._noCache=true; try { return tx(this.db, () => {
       for (const k of allowed) if (patch[k] !== undefined) {
         let v = String(patch[k]).trim();
         if (k.endsWith('_cents') || k === 'retention_hours' || k === 'initial_withdrawal_referrals' || k === 'withdraw_fee_bps') {
@@ -111,7 +112,7 @@ class Domain {
       this.audit('settings.update', 'settings', null, JSON.stringify(patch));
       const released = this.processPendingBudget();
       return { settings: this.settings(), released };
-    });
+    }); } finally { this._noCache=false; this._settingsCache=null; }
   }
   audit(action, entityType, entityId, detail = '') {
     this.db.prepare('INSERT INTO admin_audit_logs(action,entity_type,entity_id,detail) VALUES(?,?,?,?)')
@@ -123,7 +124,7 @@ class Domain {
   userByTelegram(id) { return this.db.prepare('SELECT * FROM users WHERE telegram_id=?').get(String(id)); }
   userById(id) { return this.db.prepare('SELECT * FROM users WHERE id=?').get(id); }
   wallet(userId) { return this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(userId); }
-  touchActivity(userId) { this.db.prepare("INSERT OR IGNORE INTO user_activity_days(user_id,day) VALUES(?,date('now'))").run(userId); }
+  touchActivity(userId) { const day=new Date().toISOString().slice(0,10); if (this._touched?.get(userId)===day) return; this.db.prepare("INSERT OR IGNORE INTO user_activity_days(user_id,day) VALUES(?,date('now'))").run(userId); this._touched?.set(userId,day); if (this._touched?.size>5000) this._touched.clear(); }
   recordEvent(userId, type) { this.touchActivity(userId); this.db.prepare('INSERT INTO user_events(user_id,type) VALUES(?,?)').run(userId, String(type).slice(0,80)); }
   recordGroupCheck(userId, { groupId = null, status = null, isMember = null, error = null } = {}) {
     const info = this.db.prepare('INSERT INTO group_membership_checks(user_id,group_id,status,is_member,error) VALUES(?,?,?,?,?)')
@@ -159,10 +160,15 @@ class Domain {
     return tx(this.db, () => {
       let user = this.userByTelegram(telegramId);
       if (user) {
-        this.db.prepare("UPDATE users SET username=COALESCE(?,username),first_name=COALESCE(?,first_name),last_name=COALESCE(?,last_name),language_code=COALESCE(?,language_code),photo_url=COALESCE(?,photo_url),last_activity_at=datetime('now'),updated_at=datetime('now') WHERE id=?")
-          .run(username, firstName, lastName, languageCode, photoUrl, user.id);
+        const same=(a,b)=>b==null||a===b;
+        const recent=user.last_activity_at && (Date.now()-Date.parse(user.last_activity_at.replace(' ','T')+'Z')<3600e3);
+        if (!(recent && same(user.username,username) && same(user.first_name,firstName) && same(user.last_name,lastName) && same(user.language_code,languageCode) && same(user.photo_url,photoUrl))) {
+          this.db.prepare("UPDATE users SET username=COALESCE(?,username),first_name=COALESCE(?,first_name),last_name=COALESCE(?,last_name),language_code=COALESCE(?,language_code),photo_url=COALESCE(?,photo_url),last_activity_at=datetime('now'),updated_at=datetime('now') WHERE id=?")
+            .run(username, firstName, lastName, languageCode, photoUrl, user.id);
+          user=this.userById(user.id);
+        }
         this.touchActivity(user.id);
-        return { user: this.userById(user.id), created: false, referral: null };
+        return { user, created: false, referral: null };
       }
       let referrer = null;
       if (referralCode) referrer = this.db.prepare("SELECT * FROM users WHERE referral_code=? AND telegram_id NOT LIKE 'admin-ref-%'").get(String(referralCode).trim());

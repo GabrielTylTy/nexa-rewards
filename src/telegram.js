@@ -286,7 +286,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
   async handleCallback(cb) {
     const from = cb.from, chatId = cb.message?.chat?.id ?? from.id;
     const { user } = this.domain.registerUser({ telegramId: from.id, username: from.username, firstName: from.first_name, lastName: from.last_name, languageCode: from.language_code });
-    await this.api('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+    this.api('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {}); // não bloqueia a ação
     const action = String(cb.data || '');
     if (user.status !== 'active') return this.send(chatId, '🚫 Conta bloqueada pelo administrador. Fale com o suporte.');
     if (['check_group','paid_check','wallet','history','withdraw'].includes(action) && this.throttled(user.id, action, 3000))

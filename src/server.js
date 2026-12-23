@@ -16,8 +16,8 @@ function createApp(env = process.env) {
   const bot = new TelegramBot({ domain, mp, env });
   domain.notifier = (telegramId, text) => bot.notify(telegramId, text);
   let syncing = false;
-  const syncAllDeposits = async () => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of domain.allPendingDeposits()) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } } finally { syncing = false; } };
-  setInterval(syncAllDeposits, 5000).unref?.();
+  const syncAllDeposits = async (list) => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of (list ?? domain.allPendingDeposits())) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } } finally { syncing = false; } };
+  const syncLoop=async()=>{ const list=mp.configured?domain.allPendingDeposits():[]; const had=list.length>0; if(had) await syncAllDeposits(list); setTimeout(syncLoop, had?5000:20000).unref?.(); }; setTimeout(syncLoop,5000).unref?.();
   const secret = env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'); // sem segredo fixo conhecido: sessão só vale neste processo
   if (env.SESSION_SECRET && env.SESSION_SECRET.length < 32) console.warn('[segurança] SESSION_SECRET curto (<32 caracteres); gere um segredo longo');
   const adminPassword = env.ADMIN_PASSWORD || '';
