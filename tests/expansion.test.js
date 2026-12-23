@@ -92,7 +92,7 @@ test('seed idempotente das 20 missões por nível, critérios e campanha manual'
   assert.throws(() => domain.claimMission(a.id, byKey['default:prata:2'].id), /nível Prata/);
   // campanha manual: usuário não se autovalida; admin valida
   const camp = domain.upsertMission({ title: 'Campanha teste', level: 'Bronze', goal_type: 'campaign_manual', goal_target: 1 });
-  assert.throws(() => domain.claimMission(a.id, camp.id), /validação do administrador/);
+  assert.throws(() => domain.claimMission(a.id, camp.id), /aguardando confirmação/);
   assert.equal(domain.completeMissionManually(a.id, camp.id).status, 'completed');
 });
 
