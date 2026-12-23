@@ -62,10 +62,11 @@ async function load(force){
     if(queuedLoad){queuedLoad=false;load(true)}
   }
 }
+const LEVEL_STATUS={pending:'⏳ aguardando aprovação',review:'🔎 em revisão',approved:'✅ aprovada',rejected:'⛔ rejeitada'};
 async function loadLevels(){const rows=await api('/api/admin/levels');
-table('levelRequests','<tr><th>#</th><th>Usuário</th><th>Evolução</th><th>Válidas/risco</th><th>Status</th><th>Ações</th></tr>',
-rows.map(r=>`<tr><td>${r.id}</td><td>${esc(r.first_name||'')} ${r.username?'@'+esc(r.username):''}<br><small>${esc(r.telegram_id)}</small></td><td>${esc(r.from_level)} → <b>${esc(r.to_level)}</b></td><td>${r.valid_referrals} válidas • risco ${r.risk_score} • ${r.open_alerts} alertas</td><td><span class="badge">${esc(r.status)}</span></td><td>${['pending','review'].includes(r.status)?`<button type="button" data-action="level" data-id="${r.id}" data-arg="approve">Aprovar</button><button type="button" class="secondary" data-action="level" data-id="${r.id}" data-arg="review">Revisão</button><button type="button" class="danger" data-action="level" data-id="${r.id}" data-arg="reject">Rejeitar</button>`:''}</td></tr>`),
-'Nenhuma solicitação de nível.')}
+table('levelRequests','<tr><th>#</th><th>Usuário</th><th>Subir de nível</th><th>Válidas/risco</th><th>Status</th><th>Ações</th></tr>',
+rows.map(r=>`<tr><td>${r.id}<br><small>${esc(r.created_at||'')}</small></td><td>${esc(r.first_name||'')} ${r.username?'@'+esc(r.username):''}<br><small>${esc(r.telegram_id)} • atual: ${esc(r.level||r.from_level)}</small></td><td>${esc(r.from_level)} → <b>${esc(r.to_level)}</b></td><td>${r.valid_referrals} válidas • risco ${r.risk_score} • ${r.open_alerts} alertas</td><td><span class="badge">${esc(LEVEL_STATUS[r.status]||r.status)}</span>${r.admin_note?`<br><small>${esc(r.admin_note)}</small>`:''}${r.decided_at?`<br><small>${esc(r.decided_at)}</small>`:''}</td><td>${['pending','review'].includes(r.status)?`<button type="button" data-action="level" data-id="${r.id}" data-arg="approve">⬆️ Aprovar subida</button><button type="button" class="secondary" data-action="level" data-id="${r.id}" data-arg="review">Revisão</button><button type="button" class="danger" data-action="level" data-id="${r.id}" data-arg="reject">Rejeitar</button>`:''}</td></tr>`),
+'Nenhuma solicitação de subida de nível. Quando o usuário tocar em Subir de nível no bot e cumprir a meta, a solicitação aparece aqui.')}
 async function completeMission(id){
   const raw=prompt('ID interno do usuário (veja em Usuários/perfil):','');
   if(raw===null)return;
@@ -76,10 +77,13 @@ async function completeMission(id){
   load(true);
 }
 async function levelDecide(id,decision){
-  const note=prompt(decision==='reject'?'Justificativa (obrigatória):':'Observação (opcional):','');
+  if(decision==='approve'&&!confirm('Aprovar a subida de nível #'+id+'? O usuário sobe na hora e é avisado no Telegram.'))return;
+  const note=prompt(decision==='reject'?'Justificativa (obrigatória, o usuário recebe no Telegram):':'Observação (opcional):','');
   if(note===null)return;
   if(decision==='reject'&&!note.trim()){alert('Justificativa obrigatória para rejeitar');return}
-  await api(`/api/admin/levels/${id}/decision`,{method:'POST',body:JSON.stringify({decision,note})});load(true);
+  const r=await api(`/api/admin/levels/${id}/decision`,{method:'POST',body:JSON.stringify({decision,note})});
+  alert(decision==='approve'?`✅ Subida aprovada: usuário agora é ${r.to_level} e foi avisado no Telegram.`:decision==='reject'?'⛔ Subida rejeitada; usuário avisado no Telegram.':'🔎 Marcada em revisão; usuário avisado no Telegram.');
+  load(true);
 }
 async function loadWithdrawals(){const rows=await api('/api/admin/withdrawals');
 table('withdrawals','<tr><th>#</th><th>Usuário</th><th>Identidade / Receita</th><th>Valor</th><th>Pix</th><th>Status/risco</th><th>Ações</th></tr>',
