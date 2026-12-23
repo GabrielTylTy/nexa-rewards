@@ -192,6 +192,13 @@ function createApp(env = process.env) {
               w = domain.decideWithdrawal(w.id, 'mark_paid', String(payout.id || 'payout'));
               return json(res, 200, { withdrawal: w, payout });
             }
+            if (payout && ['error','rejected','canceled','cancelled','failed'].includes(String(payout.status))) {
+              domain.db.prepare("UPDATE withdrawals SET status='approved_pending_payout' WHERE id=? AND status='payment_processing'").run(w.id);
+              domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
+                .run(w.id, payout.id ? String(payout.id) : null, String(payout.status), 'Payout recusado pelo provedor; aguardando pagamento manual');
+              w = domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(w.id);
+              return json(res, 200, { withdrawal: w, payout: { ...payout, limitation: 'Payout recusado pelo Mercado Pago; saque permanece aprovado para pagamento manual.' } });
+            }
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
               .run(w.id, payout?.id ? String(payout.id) : null, String(payout?.status || 'processing'), 'Aguardando confirmação do provedor');
             return json(res, 200, { withdrawal: domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(w.id), payout });

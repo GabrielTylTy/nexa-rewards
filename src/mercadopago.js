@@ -10,6 +10,10 @@ class MercadoPagoService {
     this.webhookSecret = env.MP_WEBHOOK_SECRET || '';
     this.environment = env.MP_ENVIRONMENT || 'test';
     this.payoutsEnabled = String(env.MP_PAYOUTS_ENABLED || 'false') === 'true';
+    // Assinatura Ed25519 exigida em produção pela Payouts API: chave privada
+    // PEM (aceita \n escapado de env). A pública é enviada ao Mercado Pago.
+    this.payoutPrivateKey = String(env.MP_PAYOUT_PRIVATE_KEY || '').replace(/\\n/g, '\n');
+    this.payoutNotificationUrl = env.MP_PAYOUT_NOTIFICATION_URL || '';
     this.fetch = fetchFn;
     this.base = 'https://api.mercadopago.com';
   }
@@ -63,13 +67,78 @@ class MercadoPagoService {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
+  /**
+   * Payout Pix via Payouts API oficial: POST /v1/payouts (lote de 1 transação).
+   * Só tenta com MP_PAYOUTS_ENABLED=true. Erro de permissão/habilitação vira
+   * mensagem clara e o chamador mantém o saque aprovado p/ pagamento manual.
+   * Idempotency-Key determinística por saque: retry nunca paga duas vezes.
+   */
   async createPayout(withdrawal = null) {
     if (!this.payoutsEnabled || !this.configured) {
       throw Object.assign(new Error('Payouts do Mercado Pago não habilitados/configurados; saque permanece para pagamento manual após aprovação.'), { code: 'PAYOUTS_NOT_ENABLED' });
     }
-    // A habilitação e o contrato exato da Payouts API dependem da conta/aplicação.
-    // Não chamamos um endpoint presumido nem simulamos transferência.
-    throw Object.assign(new Error('Payouts marcados como habilitados, mas a integração de transferência exige validação do contrato da conta antes de ativar.'), { code: 'PAYOUTS_CONTRACT_VALIDATION_REQUIRED' });
+    const w = withdrawal || {};
+    const cpf = String(w.pix_key || '').replace(/\D/g, '');
+    const netCents = Number(w.net_amount_cents ?? w.amount_cents);
+    if (!w.id || String(w.pix_key_type || 'cpf').toLowerCase() !== 'cpf' || cpf.length !== 11 || !Number.isInteger(netCents) || netCents <= 0) {
+      throw Object.assign(new Error('Saque sem chave Pix CPF válida ou valor líquido; permanece para pagamento manual.'), { code: 'PAYOUT_INVALID_WITHDRAWAL' });
+    }
+    const isProd = this.environment === 'production';
+    if (isProd && !this.payoutPrivateKey) {
+      throw Object.assign(new Error('Payout em produção exige assinatura Ed25519 (MP_PAYOUT_PRIVATE_KEY) registrada no Mercado Pago; saque permanece para pagamento manual.'), { code: 'PAYOUT_SIGNATURE_NOT_CONFIGURED' });
+    }
+    const ref = `nexa-withdrawal-${w.id}`;
+    const body = {
+      external_reference: ref,
+      description: 'Saque NEXA Rewards',
+      ...(this.payoutNotificationUrl ? { config: { notification_url: this.payoutNotificationUrl } } : {}),
+      transactions: [{
+        description: 'Saque NEXA Rewards',
+        type: 'pix',
+        pix: { type: 'CPF', chave: cpf.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4') },
+        amount: { currency: 'BRL', value: netCents / 100 },
+        external_reference: ref
+      }]
+    };
+    const bodyJson = JSON.stringify(body);
+    const headers = {
+      'X-Idempotency-Key': `nexa-payout-withdrawal-${w.id}`,
+      'X-test-token': isProd ? 'false' : 'true',
+      'X-enforce-signature': this.payoutPrivateKey ? 'true' : 'false'
+    };
+    if (this.payoutPrivateKey) {
+      try {
+        headers['X-signature'] = crypto.sign(null, Buffer.from(bodyJson), crypto.createPrivateKey(this.payoutPrivateKey)).toString('base64');
+      } catch {
+        throw Object.assign(new Error('MP_PAYOUT_PRIVATE_KEY inválida para assinatura do payout; saque permanece para pagamento manual.'), { code: 'PAYOUT_SIGNATURE_INVALID' });
+      }
+    }
+    let data;
+    try {
+      data = await this.request('/v1/payouts', { method: 'POST', body: bodyJson, headers });
+    } catch (e) {
+      if ([401, 403].includes(e.status)) {
+        throw Object.assign(new Error(`Mercado Pago recusou o payout (HTTP ${e.status}: conta/aplicação sem permissão de Payouts). Saque permanece aprovado para pagamento manual.`),
+          { code: 'PAYOUT_PERMISSION_DENIED', status: e.status });
+      }
+      throw Object.assign(new Error(`Payout não iniciado (${e.message}); saque permanece aprovado para pagamento manual.`),
+        { code: 'PAYOUT_REQUEST_FAILED', status: e.status || null });
+    }
+    const tx = Array.isArray(data.transactions) ? data.transactions[0] : null;
+    let status = String(tx?.status || data.status || 'created');
+    // 202 = aceito p/ processamento, não pago. Confere o lote uma vez:
+    // success confirma; error devolve p/ manual; senão fica processing.
+    if (data.id && !['approved', 'paid', 'completed', 'success'].includes(status)) {
+      try {
+        const batch = await this.request(`/v1/payouts/${encodeURIComponent(data.id)}`,
+          { headers: { 'X-test-token': isProd ? 'false' : 'true' } });
+        const s = batch.summary || {};
+        if (Number(s.success?.items) > 0) status = 'completed';
+        else if (Number(s.error?.items) > 0 || Number(s.canceled?.items) > 0) status = 'error';
+        else status = String(batch.status || status);
+      } catch { /* mantém status do POST */ }
+    }
+    return { id: data.id ? String(data.id) : null, transaction_id: tx?.id ? String(tx.id) : null, status, raw: data };
   }
 }
 
