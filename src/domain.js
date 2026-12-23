@@ -331,6 +331,7 @@ class Domain {
     const info = this.db.prepare('INSERT INTO deposits(user_id,amount_cents) VALUES(?,?)').run(userId, amount);
     return this.db.prepare('SELECT * FROM deposits WHERE id=?').get(Number(info.lastInsertRowid));
   }
+  pendingDeposits(userId) { return this.db.prepare("SELECT * FROM deposits WHERE user_id=? AND status='pending' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 10").all(userId); }
   attachDepositProvider(id, providerPaymentId, qrCode, qrBase64, ticketUrl) {
     this.db.prepare("UPDATE deposits SET status='pending',provider_payment_id=?,qr_code=?,qr_code_base64=?,ticket_url=? WHERE id=?")
       .run(String(providerPaymentId), qrCode || null, qrBase64 || null, ticketUrl || null, id);

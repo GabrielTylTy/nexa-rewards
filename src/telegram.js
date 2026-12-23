@@ -66,6 +66,7 @@ Conta verificada: ${u.verified_at ? 'sim' : 'não'}
 Grupo oficial: ${u.group_member_status || 'ainda não verificado'}
 Cadastro: ${u.created_at}`;
   }
+  async syncDeposits(userId) { if (!this.mp?.configured) return; for (const d of this.domain.pendingDeposits(userId)) { try { const pay = await this.mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') this.domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100)); } catch {} } }
   walletText(userId) {
     const p = this.domain.profile(userId), w = p.wallet, a = p.withdrawal_allowance;
     return `💼 <b>Minha carteira</b>
@@ -164,7 +165,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
       return;
     }
     if (text === '/suporte') return this.send(msg.chat.id, this.supportText(), { reply_markup: this.menu() });
-    if (text === '/carteira') return this.send(msg.chat.id, this.walletText(user.id), { reply_markup: this.backKeyboard([[{ text: '💳 Depósito', callback_data: 'deposit' }]]) });
+    if (text === '/carteira') { await this.syncDeposits(user.id); return this.send(msg.chat.id, this.walletText(user.id), { reply_markup: this.backKeyboard([[{ text: '💳 Depósito', callback_data: 'deposit' }]]) }); }
     return this.send(msg.chat.id, 'Escolha uma opção no menu. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
   }
   async handleState(msg, user, state, text) {
@@ -195,7 +196,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
         }
         const payment = await this.mp.createPixPayment({ depositId: deposit.id, amountCents: amount });
         this.domain.attachDepositProvider(deposit.id, payment.id, payment.qr_code, payment.qr_code_base64, payment.ticket_url);
-        return this.send(msg.chat.id, `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${payment.qr_code || ''}</code>\n\nA confirmação é automática pelo Mercado Pago.`, { reply_markup: this.menu() });
+        return this.send(msg.chat.id, `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${payment.qr_code || ''}</code>\n\nA confirmação é automática pelo Mercado Pago. Depois de pagar, toque em Minha carteira para atualizar.`, { reply_markup: this.backKeyboard([[{ text: '💼 Minha carteira', callback_data: 'wallet' }]]) });
       }
     } catch (e) {
       this.states.delete(key);
@@ -249,11 +250,11 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     ]) });
     if (action === 'referrals' || action === 'invite' || action === 'link')
       return this.send(chatId, this.referralsText(user), { reply_markup: this.backKeyboard() });
-    if (action === 'wallet' || action === 'earnings') return this.send(chatId, this.walletText(user.id), { reply_markup: this.backKeyboard([
+    if (action === 'wallet' || action === 'earnings') { await this.syncDeposits(user.id); return this.send(chatId, this.walletText(user.id), { reply_markup: this.backKeyboard([
       [{ text: '💳 Depósito', callback_data: 'deposit' }, { text: '🏦 Sacar dinheiro', callback_data: 'withdraw' }],
       [{ text: '🧾 Histórico financeiro', callback_data: 'history' }]
-    ]) });
-    if (action === 'history') {
+    ]) }); }
+    if (action === 'history') { await this.syncDeposits(user.id);
       const rows = this.domain.history(user.id, 15);
       const text = rows.length ? rows.map(t => `${t.created_at} • ${t.description || t.type}: ${brl(t.amount_cents)}`).join('\n') : 'Nenhuma movimentação ainda.';
       return this.send(chatId, `🧾 <b>Histórico financeiro</b>\n${text}`, { reply_markup: this.backKeyboard() });
