@@ -35,7 +35,7 @@ services:
       - key: REWARD_CENTS
         value: "50"
       - key: CAMPAIGN_BUDGET_CENTS
-        value: "0"
+        value: "1000"
       - key: MIN_WITHDRAW_CENTS
         value: "250"
       - key: MAX_WITHDRAW_CENTS
