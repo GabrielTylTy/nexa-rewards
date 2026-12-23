@@ -135,6 +135,12 @@ function migrate(db) {
   addCol('missions','seed_key','TEXT');
   addCol('users','group_member_status','TEXT');
   addCol('users','group_last_checked_at','TEXT');
+  // Verificação manual de identidade (conferência Receita pelo admin antes do saque)
+  addCol('users','identity_full_name','TEXT');
+  addCol('users','identity_birth_date','TEXT');
+  addCol('users','receita_check_status',"TEXT NOT NULL DEFAULT 'pendente'");
+  addCol('users','receita_checked_at','TEXT');
+  addCol('users','receita_check_note','TEXT');
   // Amplia status de saque reconstruindo a tabela só se o CHECK antigo existir.
   const wsql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='withdrawals'").get()?.sql || '';
   if (!wsql.includes('payment_processing')) {

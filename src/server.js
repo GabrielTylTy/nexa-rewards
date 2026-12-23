@@ -84,6 +84,8 @@ function createApp(env = process.env) {
         }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/referral$/);
         if (req.method === 'POST' && m) return json(res, 200, domain.adminAddReferral(Number(m[1])));
+        m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/receita-check$/);
+        if (req.method === 'POST' && m) { const b = await readBody(req); return json(res, 200, domain.setReceitaCheck(Number(m[1]), b.status, b.note || '')); }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/balance$/);
         if (req.method === 'POST' && m) { const b = await readBody(req); return json(res, 200, domain.adjustBalance(Number(m[1]), b.amount_cents)); }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/status$/);
@@ -121,8 +123,9 @@ function createApp(env = process.env) {
           const { note } = await readBody(req);
           let w = domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(Number(m[1]));
           if (!w) return json(res, 404, { error: 'Saque não encontrado' });
-          if (w.status === 'pending_manual' || w.status === 'in_analysis') w = domain.decideWithdrawal(w.id, 'approve', note || '');
           if (w.status === 'paid') return json(res, 200, { withdrawal: w, payout: { status: 'already_paid' } });
+          domain.assertReceitaChecked(w.user_id); // pendente/divergente: não aprova nem inicia payout
+          if (w.status === 'pending_manual' || w.status === 'in_analysis') w = domain.decideWithdrawal(w.id, 'approve', note || '');
           try {
             const payout = await mp.createPayout(w);
             // Só marca pago com confirmação efetiva do provedor.

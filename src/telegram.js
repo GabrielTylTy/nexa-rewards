@@ -82,7 +82,7 @@ Nível: <b>${p.level.current}</b> (${brl(p.level.reward_cents)}/indicação vál
 Indicações: ${p.referrals.total || 0} (${p.referrals.valid || 0} válidas, ${p.referrals.pending || 0} pendentes)
 Saldo disponível: <b>${brl(p.wallet.available_cents)}</b>
 Limite de saque liberado: ${brl(a.limit_cents)} (${a.bands} faixa(s)) • restante ${brl(a.remaining_cents)}
-Conta verificada: ${u.verified_at ? 'sim' : 'não'}
+Conta verificada: ${u.verified_at ? 'sim' : 'não'}${u.verified_at ? `\nConferência de identidade: ${{ pendente: 'pendente (admin confere antes do saque)', conferido: 'conferida ✅', divergente: 'divergente ⛔ fale com o suporte' }[u.receita_check_status] || 'pendente'}` : ''}
 Grupo oficial: ${u.group_member_status || 'ainda não verificado'}
 Cadastro: ${u.created_at}`;
   }
@@ -193,9 +193,9 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     try {
       if (state.step === 'verify_name') { this.states.set(key, { step: 'verify_birth', name: text }); return this.send(msg.chat.id, 'Envie sua data de nascimento (DD/MM/AAAA).'); }
       if (state.step === 'verify_birth') { { const m = text.trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/); const d = m && new Date(+m[3], +m[2]-1, +m[1]); if (!m || d.getDate() !== +m[1] || d.getMonth() !== +m[2]-1 || d > new Date() || +m[3] < 1900) throw new Error('Data inválida. Use DD/MM/AAAA.'); } this.states.set(key, { step: 'verify_cpf', name: state.name, birth: text.trim() }); return this.send(msg.chat.id, 'Agora envie seu CPF. O saque será exclusivo para a chave Pix desse CPF; outra chave ou outro CPF será recusado.'); }
-      if (state.step === 'verify_cpf') { const r = this.domain.verifyIdentity(user.id, text, text); this.states.delete(key); return this.send(msg.chat.id, `✅ Conta verificada. CPF final ${r.cpf_last4}. Saques somente para a chave Pix CPF cadastrada.`, { reply_markup: this.menu() }); }
+      if (state.step === 'verify_cpf') { const r = this.domain.verifyIdentity(user.id, text, text, { fullName: state.name, birthDate: state.birth }); this.states.delete(key); return this.send(msg.chat.id, `✅ Verificação registrada. CPF final ${r.cpf_last4}. Saques somente para a chave Pix CPF cadastrada. Antes de aprovar o saque, o administrador confere nome, nascimento e CPF; se houver divergência, o saque fica bloqueado até regularizar.`, { reply_markup: this.menu() }); }
       if (state.step === 'verify_pix') {
-        const r = this.domain.verifyIdentity(user.id, state.cpf, text);
+        const r = this.domain.verifyIdentity(user.id, state.cpf, text, { fullName: state.name, birthDate: state.birth });
         this.states.delete(key);
         return this.send(msg.chat.id, `✅ Conta verificada. CPF final ${r.cpf_last4}, Pix do tipo ${r.pix_key_type}.`, { reply_markup: this.menu() });
       }

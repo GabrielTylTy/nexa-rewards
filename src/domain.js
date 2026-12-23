@@ -242,7 +242,7 @@ class Domain {
       VALUES(?,?,?,?,?,?,?,?,?)`).run(userId, type, bucket, amount, refType, refId == null ? null : String(refId), idempotencyKey, description, availableAt);
   }
 
-  verifyIdentity(userId, cpf, pixKey) {
+  verifyIdentity(userId, cpf, pixKey, identity = {}) {
     const existing = this.userById(userId);
     if (!existing) throw new Error('Usuário não encontrado');
     if (existing.verified_at) {
@@ -255,16 +255,59 @@ class Domain {
       });
       throw new Error('Verificação já realizada uma vez. Sua credencial anterior foi mantida, saldo zerado e conta bloqueada até o admin permitir.');
     }
+    const fullName = String(identity.fullName || identity.identity_full_name || '').trim().replace(/\s+/g, ' ').slice(0, 120) || null;
+    if (fullName && fullName.split(' ').length < 2) throw new Error('Informe o nome completo igual ao CPF.');
+    let birthDate = null;
+    const rawBirth = String(identity.birthDate || identity.identity_birth_date || '').trim();
+    if (rawBirth) {
+      const m = rawBirth.match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || rawBirth.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) throw new Error('Data de nascimento inválida. Use DD/MM/AAAA.');
+      const [y, mo, d] = rawBirth.includes('/') ? [+m[3], +m[2], +m[1]] : [+m[1], +m[2], +m[3]];
+      const dt = new Date(y, mo - 1, d);
+      if (y < 1900 || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d || dt > new Date())
+        throw new Error('Data de nascimento inválida. Use DD/MM/AAAA.');
+      birthDate = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
     if (!validateCpf(cpf)) throw new Error('CPF inválido');
     const digitsOnly = String(cpf).replace(/\D/g, '');
     if (String(pixKey).replace(/\D/g, '') !== digitsOnly) throw new Error('Saque exclusivo para a chave Pix CPF cadastrada no bot. Outra chave ou outro CPF será recusado.');
     return tx(this.db, () => {
       const dupCpf = this.db.prepare('SELECT id FROM users WHERE cpf_hash=? AND id<>?').get(hash(digitsOnly), userId);
       if (dupCpf) { this.alert(userId, 'duplicate_cpf', 'high', 'CPF já usado em outra conta'); this.bumpRisk(userId, 40); throw new Error('CPF já cadastrado em outra conta. Fale com o suporte.'); }
-      this.db.prepare("UPDATE users SET cpf_hash=?,cpf_last4=?,pix_key=?,pix_key_type='cpf',verified_at=datetime('now') WHERE id=?")
-        .run(hash(digitsOnly), digitsOnly.slice(-4), digitsOnly, userId);
-      return { verified: true, cpf_last4: digitsOnly.slice(-4), pix_key_type: 'cpf', warnings: [] };
+      this.db.prepare(`UPDATE users SET cpf_hash=?,cpf_last4=?,pix_key=?,pix_key_type='cpf',verified_at=datetime('now'),
+        identity_full_name=?,identity_birth_date=?,receita_check_status='pendente',receita_checked_at=NULL,receita_check_note=NULL WHERE id=?`)
+        .run(hash(digitsOnly), digitsOnly.slice(-4), digitsOnly, fullName, birthDate, userId);
+      return { verified: true, cpf_last4: digitsOnly.slice(-4), pix_key_type: 'cpf', identity_full_name: fullName,
+        identity_birth_date: birthDate, receita_check_status: 'pendente', warnings: [] };
     });
+  }
+
+  // Conferência manual do admin (nome/nascimento/CPF vs Receita) antes de aprovar/pagar saque.
+  setReceitaCheck(userId, status, note = '') {
+    if (!['pendente','conferido','divergente'].includes(status)) throw new Error('Status de conferência inválido');
+    const user = this.userById(userId);
+    if (!user) throw new Error('Usuário não encontrado');
+    if (!user.verified_at) throw new Error('Usuário ainda não fez a verificação de CPF no bot');
+    const cleanNote = String(note || '').trim().slice(0, 500) || null;
+    this.db.prepare(`UPDATE users SET receita_check_status=?,receita_checked_at=${status === 'pendente' ? 'NULL' : "datetime('now')"},receita_check_note=? WHERE id=?`)
+      .run(status, cleanNote, userId);
+    if (status === 'divergente' && user.receita_check_status !== 'divergente')
+      this.alert(userId, 'identity_divergent', 'high', 'Dados de cadastro divergentes na conferência manual da Receita; saque bloqueado');
+    this.audit(`user.receita_check.${status}`, 'user', userId, cleanNote || '');
+    if (status === 'conferido') this.notify(userId, 'identity_checked', '✅ Identidade conferida pelo administrador. Seus saques já podem ser aprovados.');
+    if (status === 'divergente') this.notify(userId, 'identity_divergent', '⚠️ Seus dados de cadastro divergiram na conferência e o saque está bloqueado até regularizar. Fale com o suporte.');
+    const u = this.userById(userId);
+    return { id: u.id, identity_full_name: u.identity_full_name, identity_birth_date: u.identity_birth_date,
+      cpf_last4: u.cpf_last4, receita_check_status: u.receita_check_status,
+      receita_checked_at: u.receita_checked_at, receita_check_note: u.receita_check_note };
+  }
+  assertReceitaChecked(userId) {
+    const user = this.userById(userId);
+    if (!user) throw new Error('Usuário não encontrado');
+    if (user.receita_check_status === 'conferido') return user;
+    if (user.receita_check_status === 'divergente')
+      throw new Error('Identidade divergente na conferência da Receita: saque bloqueado até regularizar os dados.');
+    throw new Error('Conferência manual da Receita pendente: confira nome, nascimento e CPF no painel e marque como conferido antes de aprovar/pagar o saque.');
   }
 
   withdrawalAllowance(userId) {
@@ -328,10 +371,12 @@ class Domain {
         this.ledger(w.user_id, 'withdrawal_rejected_refund', 'available', w.amount_cents, 'withdrawal', id, `withdrawal-refund:${id}`, 'Saque recusado — saldo devolvido');
       } else if (decision === 'approve') {
         if (!['pending_manual','in_analysis'].includes(w.status)) throw new Error('Saque não está pendente');
+        this.assertReceitaChecked(w.user_id);
         this.db.prepare("UPDATE withdrawals SET status='approved_pending_payout',admin_note=?,decided_at=datetime('now') WHERE id=?").run(note, id);
         this.db.prepare("INSERT INTO payout_transactions(withdrawal_id,status,detail) VALUES(?,'awaiting_manual_or_payouts','Aprovado manualmente; pagamento ainda não confirmado')").run(id);
       } else if (decision === 'mark_paid') {
         if (!['approved_pending_payout','payment_processing','payment_failed'].includes(w.status)) throw new Error('Aprove o saque antes de marcar como pago');
+        this.assertReceitaChecked(w.user_id);
         this.db.prepare('UPDATE wallets SET blocked_cents=blocked_cents-?,total_withdrawn_cents=total_withdrawn_cents+? WHERE user_id=?').run(w.amount_cents, w.amount_cents, w.user_id);
         this.db.prepare("UPDATE withdrawals SET status='paid',admin_note=?,payout_reference=?,paid_at=datetime('now') WHERE id=?").run(note, note || null, id);
         this.ledger(w.user_id, 'withdrawal_paid', 'blocked', -w.amount_cents, 'withdrawal', id, `withdrawal-paid:${id}`, 'Saque pago após aprovação manual');
@@ -422,6 +467,8 @@ class Domain {
       withdrawals_approved: one("SELECT COUNT(*) c FROM withdrawals WHERE status='approved_pending_payout'").c,
       withdrawals_paid_cents: one("SELECT COALESCE(SUM(amount_cents),0) s FROM withdrawals WHERE status='paid'").s,
       fraud_open: one("SELECT COUNT(*) c FROM fraud_alerts WHERE status='open'").c,
+      receita_check_pending: one("SELECT COUNT(*) c FROM users WHERE verified_at IS NOT NULL AND receita_check_status='pendente'").c,
+      receita_check_divergent: one("SELECT COUNT(*) c FROM users WHERE verified_at IS NOT NULL AND receita_check_status='divergente'").c,
       campaign_budget_cents: this.settingInt('campaign_budget_cents'),
       campaign_committed_cents: this.campaignCommittedCents(),
       campaign_available_cents: this.campaignAvailableCents(),
@@ -460,14 +507,14 @@ class Domain {
   }
   adminUsers(q = '') {
     const like = `%${q}%`;
-    return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,
+    return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,u.identity_full_name,u.identity_birth_date,u.receita_check_status,u.receita_checked_at,u.receita_check_note,
       w.available_cents,w.pending_cents,w.blocked_cents,w.promo_cents,w.deposit_cents,w.total_deposits_cents,w.total_rewards_cents,w.total_withdrawn_cents
       FROM users u JOIN wallets w ON w.user_id=u.id
-      WHERE u.telegram_id NOT LIKE 'admin-ref-%' AND (u.username LIKE ? OR u.first_name LIKE ? OR u.telegram_id LIKE ? OR u.cpf_last4 LIKE ?)
-      ORDER BY u.id DESC LIMIT 200`).all(like, like, like, like);
+      WHERE u.telegram_id NOT LIKE 'admin-ref-%' AND (u.username LIKE ? OR u.first_name LIKE ? OR u.telegram_id LIKE ? OR u.cpf_last4 LIKE ? OR u.identity_full_name LIKE ?)
+      ORDER BY u.id DESC LIMIT 200`).all(like, like, like, like, like);
   }
   adminWithdrawals() {
-    const rows = this.db.prepare(`SELECT w.*,u.username,u.first_name,u.telegram_id,u.level,u.risk_score AS user_risk,u.group_member_status,u.group_last_checked_at,
+    const rows = this.db.prepare(`SELECT w.*,u.username,u.first_name,u.telegram_id,u.level,u.risk_score AS user_risk,u.group_member_status,u.group_last_checked_at,u.verified_at,u.identity_full_name,u.identity_birth_date,u.receita_check_status,u.receita_checked_at,u.receita_check_note,
       (SELECT COUNT(*) FROM referrals r WHERE r.referrer_id=u.id AND r.status='validated') valid_referrals
       FROM withdrawals w JOIN users u ON u.id=w.user_id ORDER BY w.id DESC LIMIT 200`).all();
     return rows.map(w => ({ ...w, withdrawal_allowance: this.withdrawalAllowance(w.user_id) }));
