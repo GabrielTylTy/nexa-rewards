@@ -25,10 +25,10 @@ test('níveis: evolução nunca automática, só após aprovação manual', () =
   assert.equal(reqs.length, 1);
   assert.equal(reqs[0].to_level, 'Prata');
   assert.equal(reqs[0].status, 'pending');
-  // 12ª indicação ainda paga Bronze R$0,50
+  // 12ª indicação fica pendente pelo limite Bronze de 10
   const before = domain.wallet(a.id).available_cents;
   addReferrals(domain, a, 1, 200);
-  assert.equal(domain.wallet(a.id).available_cents - before, 50);
+  assert.equal(domain.wallet(a.id).available_cents - before, 0);
   domain.decideLevelRequest(reqs[0].id, 'approve');
   assert.equal(domain.userById(a.id).level, 'Prata');
   const before2 = domain.wallet(a.id).available_cents;
