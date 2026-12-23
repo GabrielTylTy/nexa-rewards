@@ -16,7 +16,8 @@ function createApp(env = process.env) {
   const mp = new MercadoPagoService(env);
   const bot = new TelegramBot({ domain, mp, env });
   domain.notifier = (telegramId, text) => bot.notify(telegramId, text);
-  const syncAllDeposits = async () => { if (!mp.configured) return; for (const d of domain.allPendingDeposits()) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100)); } catch {} } };
+  let syncing = false;
+  const syncAllDeposits = async () => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of domain.allPendingDeposits()) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100)); } catch {} } } finally { syncing = false; } };
   setInterval(syncAllDeposits, 5000).unref?.();
   const secret = env.SESSION_SECRET || 'dev-only-change-me';
   const adminPassword = env.ADMIN_PASSWORD || '';
@@ -81,6 +82,8 @@ function createApp(env = process.env) {
           bot.notify(user.telegram_id, `🏦 Atualização do saque #${w.id}: ${w.status}. Qualquer informação ou dúvida, só falar com o suporte.`).catch(() => {});
           return json(res, 200, w);
         }
+        m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/referral$/);
+        if (req.method === 'POST' && m) return json(res, 200, domain.adminAddReferral(Number(m[1])));
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/balance$/);
         if (req.method === 'POST' && m) { const b = await readBody(req); return json(res, 200, domain.adjustBalance(Number(m[1]), b.amount_cents)); }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/status$/);
@@ -135,6 +138,7 @@ function createApp(env = process.env) {
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,status,detail) VALUES(?,?,?)')
               .run(w.id, 'awaiting_manual_or_payouts', e.message);
             domain.audit('withdrawal.approve_pay_blocked', 'withdrawal', w.id, e.message);
+            const u2 = domain.userById(w.user_id); if (u2) bot.notify(u2.telegram_id, `🏦 Saque #${w.id} aprovado, aguardando pagamento manual.`).catch(() => {});
             return json(res, 200, { withdrawal: w, payout: { status: 'not_started', limitation: e.message } });
           }
         }

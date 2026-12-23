@@ -90,6 +90,9 @@ class Domain {
         }
         this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, v);
       }
+      const fee = Number(this.setting('withdraw_fee_bps'));
+      if (fee > 10000) throw new Error('Taxa de saque inválida (máx. 10000 bps)');
+      if (this.settingInt('min_withdraw_cents') > this.settingInt('max_withdraw_cents') && this.settingInt('max_withdraw_cents') > 0) throw new Error('Saque mínimo maior que o teto por solicitação');
       this.audit('settings.update', 'settings', null, JSON.stringify(patch));
       const released = this.processPendingBudget();
       return { settings: this.settings(), released };
@@ -117,7 +120,7 @@ class Domain {
   groupStatus() {
     const last = this.db.prepare('SELECT * FROM group_membership_checks ORDER BY id DESC LIMIT 1').get() || null;
     const counts = this.db.prepare(`SELECT
-      SUM(CASE WHEN group_member_status IN ('creator','administrator','member','restricted') THEN 1 ELSE 0 END) members,
+      SUM(CASE WHEN group_member_status IN ('creator','administrator','member') THEN 1 ELSE 0 END) members,
       SUM(CASE WHEN group_member_status IN ('left','kicked') THEN 1 ELSE 0 END) non_members,
       SUM(CASE WHEN group_member_status IS NULL OR group_member_status='error' THEN 1 ELSE 0 END) unknown
       FROM users`).get();
@@ -162,7 +165,9 @@ class Domain {
   bumpRisk(userId, points) { this.db.prepare('UPDATE users SET risk_score=MIN(100,risk_score+?) WHERE id=?').run(points, userId); }
 
   campaignCommittedCents() {
-    return this.db.prepare("SELECT COALESCE(SUM(reward_cents),0) s FROM referrals WHERE status='validated'").get().s;
+    const ref = this.db.prepare("SELECT COALESCE(SUM(reward_cents),0) s FROM referrals WHERE status='validated'").get().s;
+    const mission = this.db.prepare("SELECT COALESCE(SUM(amount_cents),0) s FROM wallet_transactions WHERE type='mission_reward' AND bucket='available'").get().s;
+    return ref + mission;
   }
   campaignAvailableCents() { return Math.max(0, this.settingInt('campaign_budget_cents') - this.campaignCommittedCents()); }
 
@@ -194,13 +199,13 @@ class Domain {
     if (this.validReferralCount(referral.referrer_id) >= this.referralCap(referral.referrer_id)) { this.db.prepare("UPDATE referrals SET status='pending_budget',invalid_reason='limite de indicações do nível' WHERE id=?").run(referralId); this.checkLevelEligibility(referral.referrer_id); return { status:'pending_level_cap', referral:this.db.prepare('SELECT * FROM referrals WHERE id=?').get(referralId) }; }
     const reward = this.levelRewardCents(referral.referrer_id);
     if (reward <= 0 || this.campaignAvailableCents() < reward) {
-      this.db.prepare("UPDATE referrals SET status='pending_budget' WHERE id=?").run(referralId);
+      this.db.prepare("UPDATE referrals SET status='pending_budget',invalid_reason=NULL WHERE id=?").run(referralId);
       return { status: 'pending_budget', referral: this.db.prepare('SELECT * FROM referrals WHERE id=?').get(referralId) };
     }
     const retention = this.userById(referral.referrer_id)?.level === 'Elite' ? 0 : this.settingInt('retention_hours');
     const availableAt = new Date(Date.now() + retention * 3600e3).toISOString();
     const bucket = retention > 0 ? 'pending' : 'available';
-    this.db.prepare("UPDATE referrals SET status='validated',reward_cents=?,validated_at=datetime('now') WHERE id=?").run(reward, referralId);
+    this.db.prepare("UPDATE referrals SET status='validated',reward_cents=?,invalid_reason=NULL,validated_at=datetime('now') WHERE id=?").run(reward, referralId);
     this.db.prepare(`UPDATE wallets SET ${bucket}_cents=${bucket}_cents+?, total_rewards_cents=total_rewards_cents+? WHERE user_id=?`)
       .run(reward, reward, referral.referrer_id);
     this.ledger(referral.referrer_id, 'referral_reward', bucket, reward, 'referral', referralId,
@@ -222,6 +227,8 @@ class Domain {
       for (const t of rows) {
         const relKey = `release:${t.id}`;
         if (this.db.prepare('SELECT id FROM wallet_transactions WHERE idempotency_key=?').get(relKey)) continue;
+        const w = this.wallet(t.user_id);
+        if (!w || w.pending_cents < t.amount_cents) { this.db.prepare("UPDATE wallet_transactions SET bucket='released' WHERE id=?").run(t.id); continue; }
         this.db.prepare('UPDATE wallets SET pending_cents=pending_cents-?,available_cents=available_cents+? WHERE user_id=?')
           .run(t.amount_cents, t.amount_cents, t.user_id);
         this.ledger(t.user_id, 'reward_release', 'available', t.amount_cents, 'wallet_transaction', t.id, relKey, 'Recompensa liberada após retenção');
@@ -237,20 +244,26 @@ class Domain {
 
   verifyIdentity(userId, cpf, pixKey) {
     const existing = this.userById(userId);
-    if (existing?.verified_at) { this.db.prepare("UPDATE wallets SET available_cents=0,pending_cents=0,blocked_cents=0,promo_cents=0,deposit_cents=0 WHERE user_id=?").run(userId); this.db.prepare("UPDATE users SET status='suspended' WHERE id=?").run(userId); this.alert(userId,'second_verification','high','Segunda verificação: saldo zerado e conta bloqueada até liberação do admin'); throw new Error('Verificação já realizada uma vez. Sua credencial anterior foi mantida, saldo zerado e conta bloqueada até o admin permitir.'); }
+    if (!existing) throw new Error('Usuário não encontrado');
+    if (existing.verified_at) {
+      tx(this.db, () => {
+        this.db.prepare("UPDATE withdrawals SET status='rejected',admin_note='Cancelado: segunda verificação',decided_at=datetime('now') WHERE user_id=? AND status IN ('pending_manual','in_analysis','approved_pending_payout','payment_processing','payment_failed')").run(userId);
+        this.db.prepare("UPDATE wallet_transactions SET bucket='released' WHERE user_id=? AND type='referral_reward' AND bucket='pending'").run(userId);
+        this.db.prepare("UPDATE wallets SET available_cents=0,pending_cents=0,blocked_cents=0,promo_cents=0,deposit_cents=0 WHERE user_id=?").run(userId);
+        this.db.prepare("UPDATE users SET status='suspended' WHERE id=?").run(userId);
+        this.alert(userId,'second_verification','high','Segunda verificação: saldo zerado e conta bloqueada até liberação do admin');
+      });
+      throw new Error('Verificação já realizada uma vez. Sua credencial anterior foi mantida, saldo zerado e conta bloqueada até o admin permitir.');
+    }
     if (!validateCpf(cpf)) throw new Error('CPF inválido');
     const digitsOnly = String(cpf).replace(/\D/g, '');
     if (String(pixKey).replace(/\D/g, '') !== digitsOnly) throw new Error('Saque exclusivo para a chave Pix CPF cadastrada no bot. Outra chave ou outro CPF será recusado.');
-    const pix = { key: digitsOnly, type: 'cpf' };
-    const digits = String(cpf).replace(/\D/g, '');
     return tx(this.db, () => {
-      const dupCpf = this.db.prepare('SELECT id FROM users WHERE cpf_hash=? AND id<>?').get(hash(digits), userId);
-      const dupPix = this.db.prepare('SELECT id FROM users WHERE pix_key=? AND id<>?').get(pix.key, userId);
-      if (dupCpf) { this.alert(userId, 'duplicate_cpf', 'high', 'CPF já usado em outra conta'); this.bumpRisk(userId, 40); }
-      if (dupPix) { this.alert(userId, 'duplicate_pix', 'high', 'Chave Pix já usada em outra conta'); this.bumpRisk(userId, 40); }
-      this.db.prepare("UPDATE users SET cpf_hash=?,cpf_last4=?,pix_key=?,pix_key_type=?,verified_at=datetime('now') WHERE id=?")
-        .run(hash(digits), digits.slice(-4), pix.key, pix.type, userId);
-      return { verified: true, cpf_last4: digits.slice(-4), pix_key_type: pix.type, warnings: [dupCpf && 'duplicate_cpf', dupPix && 'duplicate_pix'].filter(Boolean) };
+      const dupCpf = this.db.prepare('SELECT id FROM users WHERE cpf_hash=? AND id<>?').get(hash(digitsOnly), userId);
+      if (dupCpf) { this.alert(userId, 'duplicate_cpf', 'high', 'CPF já usado em outra conta'); this.bumpRisk(userId, 40); throw new Error('CPF já cadastrado em outra conta. Fale com o suporte.'); }
+      this.db.prepare("UPDATE users SET cpf_hash=?,cpf_last4=?,pix_key=?,pix_key_type='cpf',verified_at=datetime('now') WHERE id=?")
+        .run(hash(digitsOnly), digitsOnly.slice(-4), digitsOnly, userId);
+      return { verified: true, cpf_last4: digitsOnly.slice(-4), pix_key_type: 'cpf', warnings: [] };
     });
   }
 
@@ -276,7 +289,7 @@ class Domain {
     return tx(this.db, () => {
       const user = this.userById(userId), wallet = this.wallet(userId);
       if (!user || user.status !== 'active') throw new Error('Conta não está ativa');
-      if (!user.verified_at || !user.pix_key) throw new Error('Verifique CPF e chave Pix antes de sacar');
+      if (!user.verified_at || !user.pix_key || user.pix_key_type !== 'cpf') throw new Error('Verifique CPF e chave Pix antes de sacar. Saque exclusivo para a chave Pix CPF cadastrada.');
       const priorWithdrawals = this.db.prepare("SELECT COUNT(*) c FROM withdrawals WHERE user_id=? AND status<>'rejected'").get(userId).c;
       const validReferrals = this.db.prepare("SELECT COUNT(*) c FROM referrals WHERE referrer_id=? AND status='validated'").get(userId).c;
       const initialReferrals = this.settingInt('initial_withdrawal_referrals');
@@ -330,25 +343,36 @@ class Domain {
 
   createDeposit(userId, amountCents) {
     const amount = Number(amountCents);
+    const user = this.userById(userId);
+    if (!user) throw new Error('Usuário não encontrado');
+    if (user.status !== 'active') throw new Error('Conta bloqueada pelo administrador.');
     if (!Number.isInteger(amount) || amount < 1000) throw new Error('Depósito mínimo de R$ 10,00');
+    if (amount > 10000000) throw new Error('Depósito máximo de R$ 100.000,00 por operação');
     const info = this.db.prepare('INSERT INTO deposits(user_id,amount_cents) VALUES(?,?)').run(userId, amount);
     return this.db.prepare('SELECT * FROM deposits WHERE id=?').get(Number(info.lastInsertRowid));
   }
   allPendingDeposits() { return this.db.prepare("SELECT * FROM deposits WHERE status='pending' AND provider_payment_id IS NOT NULL ORDER BY id LIMIT 50").all(); }
   pendingDeposits(userId) { return this.db.prepare("SELECT * FROM deposits WHERE user_id=? AND status='pending' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 10").all(userId); }
   attachDepositProvider(id, providerPaymentId, qrCode, qrBase64, ticketUrl) {
+    const d = this.db.prepare('SELECT * FROM deposits WHERE id=?').get(id);
+    if (!d) throw new Error('Depósito não encontrado');
+    if (d.status === 'paid') throw new Error('Depósito já pago; não pode ser reaberto');
+    if (d.provider_payment_id && d.provider_payment_id !== String(providerPaymentId)) throw new Error('Depósito já vinculado a outro pagamento');
     this.db.prepare("UPDATE deposits SET status='pending',provider_payment_id=?,qr_code=?,qr_code_base64=?,ticket_url=? WHERE id=?")
       .run(String(providerPaymentId), qrCode || null, qrBase64 || null, ticketUrl || null, id);
     return this.db.prepare('SELECT * FROM deposits WHERE id=?').get(id);
   }
+  failDeposit(id) { this.db.prepare("UPDATE deposits SET status='provider_error' WHERE id=? AND status<>'paid'").run(id); }
+  hasRecentPaidDeposit(userId) { return Boolean(this.db.prepare("SELECT id FROM deposits WHERE user_id=? AND status='paid' AND paid_at>=datetime('now','-1 day')").get(userId)); }
+  hasPendingDeposit(userId) { return Boolean(this.db.prepare("SELECT id FROM deposits WHERE user_id=? AND status='pending' AND provider_payment_id IS NOT NULL").get(userId)); }
   confirmDepositByProviderPayment(providerPaymentId, paidAmountCents) {
     return tx(this.db, () => {
       const d = this.db.prepare('SELECT * FROM deposits WHERE provider_payment_id=?').get(String(providerPaymentId));
       if (!d) return { status: 'deposit_not_found' };
       if (d.status === 'paid') return { status: 'already_paid', deposit: d };
       if (Number(paidAmountCents) !== d.amount_cents) {
-        this.alert(d.user_id, 'deposit_amount_mismatch', 'high', `Deposit ${d.id}`);
-        return { status: 'amount_mismatch', deposit: d };
+        if (d.status !== 'amount_mismatch') { this.db.prepare("UPDATE deposits SET status='amount_mismatch' WHERE id=?").run(d.id); this.alert(d.user_id, 'deposit_amount_mismatch', 'high', `Deposit ${d.id}`); }
+        return { status: 'amount_mismatch', deposit: this.db.prepare('SELECT * FROM deposits WHERE id=?').get(d.id) };
       }
       this.db.prepare("UPDATE deposits SET status='paid',paid_at=datetime('now') WHERE id=?").run(d.id);
       this.db.prepare('UPDATE wallets SET deposit_cents=deposit_cents+?,total_deposits_cents=total_deposits_cents+? WHERE user_id=?')
@@ -382,12 +406,12 @@ class Domain {
     return this.db.prepare(`SELECT u.id,u.username,u.first_name,u.level,COUNT(r.id) valid_referrals,
       COALESCE(SUM(r.reward_cents),0) rewards_cents FROM users u
       LEFT JOIN referrals r ON r.referrer_id=u.id AND r.status='validated' ${where}
-      GROUP BY u.id ORDER BY valid_referrals DESC,rewards_cents DESC LIMIT ?`).all(limit);
+      WHERE u.telegram_id NOT LIKE 'admin-ref-%' GROUP BY u.id ORDER BY valid_referrals DESC,rewards_cents DESC LIMIT ?`).all(limit);
   }
   dashboard() {
     const one = sql => this.db.prepare(sql).get();
     return {
-      users: one('SELECT COUNT(*) c FROM users').c,
+      users: one("SELECT COUNT(*) c FROM users WHERE telegram_id NOT LIKE 'admin-ref-%'").c,
       active_users: one("SELECT COUNT(*) c FROM users WHERE status='active'").c,
       referrals: one('SELECT COUNT(*) c FROM referrals').c,
       valid_referrals: one("SELECT COUNT(*) c FROM referrals WHERE status='validated'").c,
@@ -409,14 +433,37 @@ class Domain {
       settings: this.settings()
     };
   }
-  adjustBalance(userId, amountCents) { const amt=Math.trunc(Number(amountCents)); if(!amt) throw new Error('Valor inválido'); const w=this.wallet(userId); if(w.available_cents+amt<0) throw new Error('Saldo insuficiente'); this.db.prepare('UPDATE wallets SET available_cents=available_cents+? WHERE user_id=?').run(amt,userId); this.ledger(userId,'admin_adjustment','available',amt,'admin',null,`admin:${userId}:${Date.now()}`,'Ajuste manual do admin'); this.notify(userId,'balance_adjusted',`Saldo atualizado pelo admin: ${brl(this.wallet(userId).available_cents)} disponível.`); return this.wallet(userId); }
-  adminAddReferral(userId) { const ghost=this.registerUser({telegramId:`admin-ref-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,firstName:'Indicação admin'}).user; const r=this.db.prepare("INSERT INTO referrals(referrer_id,referred_id,status,channel_joined_at) VALUES(?,?,'pending_channel',datetime('now'))").run(userId,ghost.id); const res=this.creditReferralIfBudget(Number(r.lastInsertRowid)); this.audit('admin.referral_added','user',userId,res.status); return res; }
+  adjustBalance(userId, amountCents) {
+    const amt = Math.trunc(Number(amountCents));
+    if (!amt || !Number.isFinite(amt)) throw new Error('Valor inválido');
+    if (!this.userById(userId)) throw new Error('Usuário não encontrado');
+    return tx(this.db, () => {
+      const w = this.wallet(userId);
+      if (!w) throw new Error('Usuário não encontrado');
+      if (w.available_cents + amt < 0) throw new Error('Saldo insuficiente');
+      this.db.prepare('UPDATE wallets SET available_cents=available_cents+? WHERE user_id=?').run(amt, userId);
+      this.ledger(userId, 'admin_adjustment', 'available', amt, 'admin', null, `admin:${userId}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`, 'Ajuste manual do admin');
+      this.audit('admin.balance_adjust', 'user', userId, String(amt));
+      this.notify(userId, 'balance_adjusted', `Saldo atualizado pelo admin: ${brl(this.wallet(userId).available_cents)} disponível.`);
+      return this.wallet(userId);
+    });
+  }
+  adminAddReferral(userId) {
+    const user = this.userById(userId);
+    if (!user) throw new Error('Usuário não encontrado');
+    if (user.status !== 'active') throw new Error('Conta não está ativa');
+    const ghost = this.registerUser({ telegramId: `admin-ref-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`, firstName: 'Indicação admin', origin: 'admin_referral' }).user;
+    const r = this.db.prepare("INSERT INTO referrals(referrer_id,referred_id,status,channel_joined_at) VALUES(?,?,'pending_channel',datetime('now'))").run(userId, ghost.id);
+    const res = this.creditReferralIfBudget(Number(r.lastInsertRowid));
+    this.audit('admin.referral_added', 'user', userId, res.status);
+    return res;
+  }
   adminUsers(q = '') {
     const like = `%${q}%`;
     return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,
       w.available_cents,w.pending_cents,w.blocked_cents,w.promo_cents,w.deposit_cents,w.total_deposits_cents,w.total_rewards_cents,w.total_withdrawn_cents
       FROM users u JOIN wallets w ON w.user_id=u.id
-      WHERE u.username LIKE ? OR u.first_name LIKE ? OR u.telegram_id LIKE ? OR u.cpf_last4 LIKE ?
+      WHERE u.telegram_id NOT LIKE 'admin-ref-%' AND (u.username LIKE ? OR u.first_name LIKE ? OR u.telegram_id LIKE ? OR u.cpf_last4 LIKE ?)
       ORDER BY u.id DESC LIMIT 200`).all(like, like, like, like);
   }
   adminWithdrawals() {
@@ -432,6 +479,7 @@ class Domain {
   }
   setUserStatus(userId, status, note = '') {
     if (!['active','suspended','blocked'].includes(status)) throw new Error('Status inválido');
+    if (!this.userById(userId)) throw new Error('Usuário não encontrado');
     this.db.prepare('UPDATE users SET status=? WHERE id=?').run(status, userId);
     this.audit('user.status', 'user', userId, `${status} ${note}`);
     return this.userById(userId);
@@ -451,17 +499,19 @@ class Domain {
     const current = LEVELS.find(l => l.name === (user?.level || 'Bronze')) || LEVELS[0];
     const idx = LEVELS.indexOf(current);
     const next = LEVELS[idx + 1] || null;
-    const valid = this.validReferralCount(userId) + this.db.prepare("SELECT COUNT(*) c FROM referrals WHERE referrer_id=? AND status='pending_budget' AND invalid_reason='limite de indicações do nível'").get(userId).c;
+    const valid = this.validReferralCount(userId);
+    const capPending = this.db.prepare("SELECT COUNT(*) c FROM referrals WHERE referrer_id=? AND status='pending_budget' AND invalid_reason='limite de indicações do nível'").get(userId).c;
+    const eligible = valid + capPending;
     const pending = this.db.prepare("SELECT * FROM level_requests WHERE user_id=? AND status IN ('pending','review') ORDER BY id DESC").get(userId) || null;
-    return { current: current.name, reward_cents: this.levelRewardCents(userId), valid_referrals: valid, referral_cap: current.referral_cap, referrals_remaining: Math.max(0,current.referral_cap-valid),
-      next: next ? { name: next.name, min: next.min, reward_cents: next.reward_cents, remaining: Math.max(0, next.min - valid) } : null,
+    return { current: current.name, reward_cents: this.levelRewardCents(userId), valid_referrals: valid, eligible_referrals: eligible, referral_cap: current.referral_cap, referrals_remaining: Math.max(0,current.referral_cap-valid),
+      next: next ? { name: next.name, min: next.min, reward_cents: next.reward_cents, remaining: Math.max(0, next.min - eligible) } : null,
       pending_request: pending, levels: LEVELS, withdrawal_allowance: this.withdrawalAllowance(userId) };
   }
   checkLevelEligibility(userId) {
     const info = this.levelInfo(userId);
-    if (!info.next || info.valid_referrals < info.next.min || info.pending_request) return null;
+    if (!info.next || info.eligible_referrals < info.next.min || info.pending_request) return null;
     const r = this.db.prepare('INSERT INTO level_requests(user_id,from_level,to_level,valid_referrals) VALUES(?,?,?,?)')
-      .run(userId, info.current, info.next.name, info.valid_referrals);
+      .run(userId, info.current, info.next.name, info.eligible_referrals);
     const req = this.db.prepare('SELECT * FROM level_requests WHERE id=?').get(Number(r.lastInsertRowid));
     this.notify(userId, 'level_requested', `Você atingiu os requisitos para o nível ${info.next.name}. A evolução aguarda aprovação manual do administrador.`);
     this.audit('level.requested', 'level_request', req.id, `${info.current} -> ${info.next.name}`);
@@ -521,7 +571,7 @@ class Domain {
       const row = this.db.prepare('SELECT * FROM notifications WHERE id=?').get(Number(info.lastInsertRowid));
       if (this.notifier && userId) {
         const user = this.userById(userId);
-        if (user) Promise.resolve(this.notifier(user.telegram_id, text))
+        if (user) Promise.resolve().then(() => this.notifier(user.telegram_id, text))
           .then(() => this.db.prepare("UPDATE notifications SET status='sent',sent_at=datetime('now') WHERE id=?").run(row.id))
           .catch(e => this.db.prepare("UPDATE notifications SET status='failed',detail=? WHERE id=?").run(String(e.message || e).slice(0, 500), row.id));
       }
@@ -621,13 +671,13 @@ class Domain {
         throw new Error('Missão de campanha aguardando confirmação');
       if (m.level === 'Bronze' && m.seed_key && m.seed_key !== 'default:bronze:1') { const dep = this.db.prepare("SELECT id FROM missions WHERE seed_key='default:bronze:1'").get(); if (dep && !this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(dep.id, userId)) throw new Error('Conclua primeiro a missão de depósito de R$ 10,00 para liberar a próxima missão'); }
       if (this.missionProgress(userId, m) < m.goal_target) throw new Error('Meta da missão ainda não atingida');
+      if (m.reward_cents > 0) this.assertCreditCap(m.reward_cents);
       const info = this.db.prepare('INSERT OR IGNORE INTO mission_completions(mission_id,user_id,reward_cents) VALUES(?,?,?)').run(missionId, userId, m.reward_cents);
       if (!info.changes) return { status: 'already_completed' };
       if (m.reward_cents > 0) {
-        this.assertCreditCap(m.reward_cents);
         if (m.goal_type === 'group') { this.db.prepare('UPDATE wallets SET available_cents=available_cents+?,total_rewards_cents=total_rewards_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'available', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão concluída: ${m.title}`); } else { this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão concluída: ${m.title} (saldo promocional)`); }
       }
-      this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}${m.reward_cents ? ` • ${brl(m.reward_cents)} promocional` : ''}.`);
+      this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}${m.reward_cents ? ` • ${brl(m.reward_cents)} ${m.goal_type === 'group' ? 'disponível' : 'promocional'}` : ''}.`);
       return { status: 'completed', mission: m };
     });
   }
@@ -639,8 +689,8 @@ class Domain {
       const info = this.db.prepare('INSERT OR IGNORE INTO mission_completions(mission_id,user_id,reward_cents) VALUES(?,?,?)').run(missionId, userId, m.reward_cents);
       if (info.changes && m.reward_cents > 0) {
         this.assertCreditCap(m.reward_cents);
-        this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId);
-        this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão validada pelo administrador: ${m.title}`);
+        if (m.goal_type === 'group') { this.db.prepare('UPDATE wallets SET available_cents=available_cents+?,total_rewards_cents=total_rewards_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'available', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão validada pelo administrador: ${m.title}`); }
+        else { this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão validada pelo administrador: ${m.title}`); }
       }
       this.audit('mission.manual_complete', 'mission', missionId, `user=${userId} ${note}`);
       if (info.changes) this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}.`);

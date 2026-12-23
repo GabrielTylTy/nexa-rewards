@@ -56,7 +56,7 @@ class MercadoPagoService {
       const [k, ...v] = p.trim().split('='); return [k, v.join('=')];
     }));
     if (!parts.ts || !parts.v1) return false;
-    const manifest = `id:${dataId};request-id:${requestId || ''};ts:${parts.ts};`;
+    const manifest = `id:${String(dataId).toLowerCase()};request-id:${requestId || ''};ts:${parts.ts};`;
     const expected = crypto.createHmac('sha256', this.webhookSecret).update(manifest).digest('hex');
     const a = Buffer.from(expected), b = Buffer.from(parts.v1);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
