@@ -47,8 +47,9 @@ function createApp(env = process.env) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS, ...headers }); res.end(JSON.stringify(data));
   };
   const readBody = (req, limit = 262144) => new Promise((resolve, reject) => {
-    let raw = ''; let done = false;
-    req.on('data', c => { raw += c; if (raw.length > limit && !done) { done = true; reject(new Error('Corpo da requisição muito grande')); req.destroy(); } });
+    let raw = ''; let bytes = 0; let done = false;
+    req.on('data', c => { bytes += c.length; if (bytes > limit) { if (!done) { done = true;
+      const e = new Error('Corpo da requisição muito grande'); e.status = 413; reject(e); } return; } raw += c; });
     req.on('end', () => { if (done) return; done = true; try { const v = raw ? JSON.parse(raw) : {};
       if (!v || typeof v !== 'object' || Array.isArray(v)) return reject(new Error('JSON inválido')); resolve(v); } catch { reject(new Error('JSON inválido')); } });
     req.on('error', e => { if (!done) { done = true; reject(e); } });
@@ -57,11 +58,20 @@ function createApp(env = process.env) {
   const webhookHits = new Map(); // ip -> {count, resetAt}
   const clientIp = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',').pop().trim();
   const secureCookie = req => String(req.headers['x-forwarded-proto'] || '').includes('https') ? '; Secure' : '';
+  // Anti-CSRF: POST exige JSON (form cross-site não consegue sem preflight)
+  // e Origin/Sec-Fetch-Site, quando presentes, têm de ser da mesma origem.
+  const csrfBlocked = req => {
+    if (!String(req.headers['content-type'] || '').includes('application/json')) return 415;
+    const origin = req.headers.origin;
+    if (origin) { try { if (new URL(origin).host !== req.headers.host) return 403; } catch { return 403; } }
+    if (req.headers['sec-fetch-site'] === 'cross-site') return 403;
+    return 0;
+  };
 
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (req.method === 'GET' && url.pathname === '/health') {
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/health') {
         // Health público mínimo: sem orçamento/saldos nem detalhes internos.
         return json(res, 200, { ok: true, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
           payouts_enabled: mp.payoutsEnabled });
@@ -78,6 +88,8 @@ function createApp(env = process.env) {
         return json(res, result.status === 'invalid_signature' ? 401 : 200, result);
       }
       if (req.method === 'POST' && url.pathname === '/api/admin/login') {
+        const blocked = csrfBlocked(req);
+        if (blocked) return json(res, blocked, { error: blocked === 415 ? 'Content-Type deve ser application/json' : 'Origem não permitida' });
         const ip = clientIp(req); // último IP da cadeia (o proxy acrescenta o real; o primeiro é forjável)
         const att = loginAttempts.get(ip) || { fails: 0, blockedUntil: 0 };
         if (att.blockedUntil > Date.now()) return json(res, 429, { error: 'Muitas tentativas; aguarde alguns minutos' });
@@ -97,15 +109,9 @@ function createApp(env = process.env) {
         return json(res, 200, { ok: true }, { 'Set-Cookie': `admin_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200${secureCookie(req)}` });
       }
       if (url.pathname.startsWith('/api/admin/')) {
-        // Anti-CSRF: POST exige JSON (form cross-site não consegue sem preflight)
-        // e Origin/Sec-Fetch-Site, quando presentes, têm de ser da mesma origem.
         if (req.method === 'POST') {
-          if (!String(req.headers['content-type'] || '').includes('application/json'))
-            return json(res, 415, { error: 'Content-Type deve ser application/json' });
-          const origin = req.headers.origin;
-          if (origin) { try { if (new URL(origin).host !== req.headers.host) return json(res, 403, { error: 'Origem não permitida' }); }
-            catch { return json(res, 403, { error: 'Origem não permitida' }); } }
-          if (req.headers['sec-fetch-site'] === 'cross-site') return json(res, 403, { error: 'Origem não permitida' });
+          const blocked = csrfBlocked(req);
+          if (blocked) return json(res, blocked, { error: blocked === 415 ? 'Content-Type deve ser application/json' : 'Origem não permitida' });
         }
         if (!verifySession(req)) return json(res, 401, { error: 'Não autorizado' });
         if (req.method === 'POST' && url.pathname === '/api/admin/logout') {
@@ -201,18 +207,22 @@ function createApp(env = process.env) {
         }
         return json(res, 404, { error: 'Rota não encontrada' });
       }
+      if (url.pathname === '/favicon.ico') { res.writeHead(204, SEC_HEADERS); return res.end(); }
       const files = { '/': 'index.html', '/admin': 'index.html', '/admin.css': 'admin.css', '/admin.js': 'admin.js' };
-      if (req.method === 'GET' && files[url.pathname]) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && files[url.pathname]) {
         const file = path.join(__dirname, '..', 'public', files[url.pathname]);
         const type = file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'text/html';
-        res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Cache-Control': 'no-store', ...SEC_HEADERS }); return res.end(fs.readFileSync(file));
+        const body = fs.readFileSync(file);
+        res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Content-Length': body.length, 'Cache-Control': 'no-store', ...SEC_HEADERS });
+        return res.end(req.method === 'HEAD' ? undefined : body);
       }
       return json(res, 404, { error: 'Não encontrado' });
     } catch (e) {
       console.error(e);
       // Não vaza stack/caminho/segredo: só a mensagem de domínio, truncada.
+      if (res.writableEnded || res.destroyed) return;
       const msg = String(e.message || 'Erro interno').replace(/(postgres(?:ql)?:\/\/)[^\s]+/gi, '$1[oculto]').slice(0, 300);
-      return json(res, 400, { error: msg });
+      return json(res, e.status || 400, { error: msg });
     }
   });
   server.headersTimeout = 15000; server.requestTimeout = 60000; server.keepAliveTimeout = 5000;
