@@ -20,7 +20,7 @@ function createApp(env = process.env) {
   domain.notifier = (telegramId, text, opts) => bot.notify(telegramId, text, opts);
   let syncing = false;
   const syncAllDeposits = async (list) => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of (list ?? domain.allPendingDeposits())) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } } finally { syncing = false; } };
-  const syncLoop=async()=>{ const list=mp.configured?domain.allPendingDeposits():[]; const had=list.length>0; if(had) await syncAllDeposits(list); setTimeout(syncLoop, had?5000:20000).unref?.(); }; setTimeout(syncLoop,5000).unref?.();
+  const syncLoop=async()=>{ try { domain.releaseMaturedRewards(); } catch {} const list=mp.configured?domain.allPendingDeposits():[]; const had=list.length>0; if(had) await syncAllDeposits(list); setTimeout(syncLoop, had?5000:20000).unref?.(); }; setTimeout(syncLoop,5000).unref?.();
   // Saque Efí em payment_processing: consulta a Efí até REALIZADO, marca
   // pago e avisa o usuário no Telegram (confirmPayoutPaid notifica 1x).
   // Recusado/devolvido volta p/ pagamento manual; erro de rede mantém
@@ -50,6 +50,8 @@ function createApp(env = process.env) {
   if (env.SESSION_SECRET && env.SESSION_SECRET.length < 32) console.warn('[segurança] SESSION_SECRET curto (<32 caracteres); gere um segredo longo');
   const adminPassword = env.ADMIN_PASSWORD || '';
   if (adminPassword && adminPassword.length < 12) console.warn('[segurança] ADMIN_PASSWORD curta (<12 caracteres); troque por uma senha longa e única');
+  let healthCache = null;
+  const staticCache = new Map(); // painel: arquivo lido 1x, ETag p/ 304
   const revokedSessions = new Set(); // jti revogados no logout (sessão não vale após sair)
 
   const sign = payload => {
@@ -100,8 +102,14 @@ function createApp(env = process.env) {
     try {
       const url = new URL(req.url, 'http://localhost');
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/health') {
-        // Health público mínimo: sem orçamento/saldos nem detalhes internos.
-        return json(res, 200, { ok: true, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
+        // Health público mínimo, mas honesto: ping no banco (cache 5s p/
+        // não custar round-trip a cada keep-alive).
+        const now = Date.now();
+        if (!healthCache || now - healthCache.at > 5000) {
+          let dbOk = true; try { db.prepare('SELECT 1 AS ok').get(); } catch { dbOk = false; }
+          healthCache = { at: now, dbOk };
+        }
+        return json(res, healthCache.dbOk ? 200 : 503, { ok: healthCache.dbOk, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
           payouts_enabled: mp.payoutsEnabled || efi.payoutsEnabled, efi_payouts_enabled: efi.payoutsEnabled });
       }
       if (req.method === 'GET' && url.pathname === '/terms') return json(res, 200, { terms: TERMS });
@@ -174,7 +182,10 @@ function createApp(env = process.env) {
           const { decision, note } = await readBody(req);
           const w = domain.decideWithdrawal(Number(m[1]), decision, note || '');
           const user = domain.userById(w.user_id);
-          bot.notify(user.telegram_id, `🏦 Atualização do saque #${w.id}: ${w.status}. Qualquer informação ou dúvida, só falar com o suporte.`).catch(() => {});
+          const labels = { approved_pending_payout: 'aprovado, aguardando pagamento', rejected: 'recusado (saldo devolvido)', paid: 'pago' };
+          // Aprovação manual some em 5s (pedido do dono); recusa/pago ficam.
+          bot.notify(user.telegram_id, `🏦 Saque #${w.id} ${labels[w.status] || w.status}. Qualquer informação ou dúvida, só falar com o suporte.`,
+            w.status === 'approved_pending_payout' ? { deleteAfterMs: 5000 } : {}).catch(() => {});
           return json(res, 200, w);
         }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/referral$/);
@@ -242,6 +253,8 @@ function createApp(env = process.env) {
             }
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
               .run(w.id, payout?.id ? String(payout.id) : null, String(payout?.status || 'processing'), 'Aguardando confirmação do provedor');
+            const u3 = domain.userById(w.user_id);
+            if (u3) bot.notify(u3.telegram_id, `🏦 Saque #${w.id} aprovado e em processamento no banco. Avisamos aqui quando creditar.`, { deleteAfterMs: 5000 }).catch(() => {});
             return json(res, 200, { withdrawal: domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(w.id), payout });
           } catch (e) {
             domain.db.prepare("UPDATE withdrawals SET status='approved_pending_payout' WHERE id=? AND status='payment_processing'").run(w.id);
@@ -259,10 +272,15 @@ function createApp(env = process.env) {
       if (url.pathname === '/favicon.ico') { res.writeHead(204, SEC_HEADERS); return res.end(); }
       const files = { '/': 'index.html', '/admin': 'index.html', '/admin.css': 'admin.css', '/admin.js': 'admin.js' };
       if ((req.method === 'GET' || req.method === 'HEAD') && files[url.pathname]) {
-        const file = path.join(__dirname, '..', 'public', files[url.pathname]);
-        const type = file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'text/html';
-        const body = fs.readFileSync(file);
-        res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Content-Length': body.length, 'Cache-Control': 'no-store', ...SEC_HEADERS });
+        const name = files[url.pathname];
+        if (!staticCache.has(name)) {
+          const body = fs.readFileSync(path.join(__dirname, '..', 'public', name));
+          staticCache.set(name, { body, etag: '"' + crypto.createHash('sha256').update(body).digest('hex').slice(0, 16) + '"' });
+        }
+        const { body, etag } = staticCache.get(name);
+        const type = name.endsWith('.css') ? 'text/css' : name.endsWith('.js') ? 'text/javascript' : 'text/html';
+        if (req.headers['if-none-match'] === etag) { res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...SEC_HEADERS }); return res.end(); }
+        res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Content-Length': body.length, 'Cache-Control': 'no-cache', ETag: etag, ...SEC_HEADERS });
         return res.end(req.method === 'HEAD' ? undefined : body);
       }
       return json(res, 404, { error: 'Não encontrado' });
@@ -283,5 +301,7 @@ if (require.main === module) {
   const port = Number(process.env.PORT || 3000);
   server.listen(port, () => console.log(`[http] http://localhost:${port}  painel: /admin  health: /health`));
   bot.startPolling().catch(e => console.error('[telegram]', e));
+  // Deploy/restart (Render manda SIGTERM): para de aceitar e encerra limpo.
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { bot.stop(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 5000).unref?.(); });
 }
 module.exports = { createApp };

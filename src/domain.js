@@ -422,7 +422,7 @@ class Domain {
         if (!String(note || '').trim()) throw new Error('Marcar pago exige a referência/comprovante do pagamento manual');
         if (this.userById(w.user_id)?.status !== 'active') throw new Error('Conta suspensa/bloqueada: saque não pode ser pago');
         this.assertReceitaChecked(w.user_id);
-        this.db.prepare('UPDATE wallets SET blocked_cents=blocked_cents-?,total_withdrawn_cents=total_withdrawn_cents+? WHERE user_id=?').run(w.amount_cents, w.amount_cents, w.user_id);
+        this.db.prepare('UPDATE wallets SET blocked_cents=CASE WHEN blocked_cents>=? THEN blocked_cents-? ELSE 0 END,total_withdrawn_cents=total_withdrawn_cents+? WHERE user_id=?').run(w.amount_cents, w.amount_cents, w.amount_cents, w.user_id);
         this.db.prepare("UPDATE withdrawals SET status='paid',admin_note=?,payout_reference=?,paid_at=datetime('now') WHERE id=?").run(note, note || null, id);
         this.ledger(w.user_id, 'withdrawal_paid', 'blocked', -w.amount_cents, 'withdrawal', id, `withdrawal-paid:${id}`, 'Saque pago após aprovação manual');
       } else throw new Error('Decisão inválida');
@@ -451,8 +451,10 @@ class Domain {
       const upd = this.db.prepare("UPDATE withdrawals SET status='paid',payout_reference=?,paid_at=datetime('now') WHERE id=? AND status=?")
         .run(ref, id, w.status);
       if (!upd.changes) return { status: 'already_paid', withdrawal: this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id) };
-      this.db.prepare('UPDATE wallets SET blocked_cents=blocked_cents-?,total_withdrawn_cents=total_withdrawn_cents+? WHERE user_id=?')
-        .run(w.amount_cents, w.amount_cents, w.user_id);
+      // Clamp: se o bloqueado foi zerado (ex.: 2ª verificação) e o banco
+      // mesmo assim creditou, marcar pago não pode quebrar no CHECK >=0.
+      this.db.prepare('UPDATE wallets SET blocked_cents=CASE WHEN blocked_cents>=? THEN blocked_cents-? ELSE 0 END,total_withdrawn_cents=total_withdrawn_cents+? WHERE user_id=?')
+        .run(w.amount_cents, w.amount_cents, w.amount_cents, w.user_id);
       this.ledger(w.user_id, 'withdrawal_paid', 'blocked', -w.amount_cents, 'withdrawal', id, `withdrawal-paid:${id}`, 'Saque creditado pelo banco (Pix confirmado)');
       this.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
         .run(id, ref, 'completed', 'Pix creditado e confirmado pelo provedor');
@@ -629,7 +631,7 @@ class Domain {
     const rows = this.db.prepare(`SELECT w.*,u.username,u.first_name,u.telegram_id,u.level,u.risk_score AS user_risk,u.group_member_status,u.group_last_checked_at,u.verified_at,u.identity_full_name,u.identity_birth_date,u.receita_check_status,u.receita_checked_at,u.receita_check_note,
       (SELECT COUNT(*) FROM referrals r WHERE r.referrer_id=u.id AND r.status='validated') valid_referrals
       FROM withdrawals w JOIN users u ON u.id=w.user_id ORDER BY w.id DESC LIMIT 200`).all();
-    return rows.map(w => ({ ...w, withdrawal_allowance: this.withdrawalAllowance(w.user_id) }));
+    return rows; // sem N+1: allowance por linha custava 1 query/saque no Postgres
   }
   adminReferrals() {
     return this.db.prepare(`SELECT r.*,a.username referrer_username,b.username referred_username
@@ -737,7 +739,8 @@ class Domain {
         const user = this.userById(userId);
         if (user) Promise.resolve().then(() => this.notifier(user.telegram_id, text, opts))
           .then(() => this.db.prepare("UPDATE notifications SET status='sent',sent_at=datetime('now') WHERE id=?").run(row.id))
-          .catch(e => this.db.prepare("UPDATE notifications SET status='failed',detail=? WHERE id=?").run(String(e.message || e).slice(0, 500), row.id));
+          .catch(e => this.db.prepare("UPDATE notifications SET status='failed',detail=? WHERE id=?").run(String(e.message || e).slice(0, 500), row.id))
+          .catch(() => {}); // falha ao gravar status não vira unhandled rejection
       }
       return row;
     } catch { return null; }
@@ -809,22 +812,40 @@ class Domain {
     const rows = this.db.prepare(`SELECT * FROM missions ORDER BY active DESC,CASE level ${order} ELSE 99 END,id`).all();
     if (!userId) return rows;
     const userLevelIdx = Math.max(0, LEVELS.findIndex(l => l.name === (this.userById(userId)?.level || 'Bronze')));
-    return rows.map(m => ({ ...m, progress: this.missionProgress(userId, m),
+    // Batch: 1 query de concluídas + agregados 1x (antes: ~2 queries/missão,
+    // cada uma um round-trip bloqueante ao Postgres).
+    const done = new Set(this.db.prepare('SELECT mission_id FROM mission_completions WHERE user_id=?').all(userId).map(r => r.mission_id));
+    const ctx = this.missionContext(userId, done);
+    return rows.map(m => ({ ...m, progress: this.missionProgress(userId, m, ctx),
       unlocked: LEVELS.findIndex(l => l.name === m.level) <= userLevelIdx,
-      completed: Boolean(this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(m.id, userId)) }));
+      completed: done.has(m.id) }));
   }
-  missionProgress(userId, mission) {
+  missionContext(userId, done = null) {
     const one = sql => this.db.prepare(sql).get(userId).c;
+    const user = this.userById(userId);
+    return { done,
+      depositSum: this.db.prepare("SELECT COALESCE(SUM(amount_cents),0) c FROM deposits WHERE user_id=? AND status='paid'").get(userId).c,
+      depositCount: one("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='paid'"),
+      verified: user?.verified_at ? 1 : 0,
+      group: ['member','administrator','creator'].includes(user?.group_member_status) ? 1 : 0,
+      explore: one(`SELECT COUNT(DISTINCT type) c FROM user_events WHERE user_id=?
+        AND type IN ('profile','referrals','wallet','level','missions','ranking','history','group')`),
+      shareLink: one("SELECT COUNT(*) c FROM user_events WHERE user_id=? AND type IN ('share_link','referrals')"),
+      activeDays: one('SELECT COUNT(*) c FROM user_activity_days WHERE user_id=?'),
+      validReferrals: this.validReferralCount(userId) };
+  }
+  missionProgress(userId, mission, ctx = null) {
+    const c = ctx || this.missionContext(userId);
     switch (mission.goal_type) {
-      case 'deposit': return mission.goal_target > 1 ? this.db.prepare("SELECT COALESCE(SUM(amount_cents),0) c FROM deposits WHERE user_id=? AND status='paid'").get(userId).c : one("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='paid'");
-      case 'profile': return this.userById(userId)?.verified_at ? 1 : 0;
-      case 'group': return ['member','administrator','creator'].includes(this.userById(userId)?.group_member_status) ? 1 : 0;
-      case 'explore': return one(`SELECT COUNT(DISTINCT type) c FROM user_events WHERE user_id=?
-        AND type IN ('profile','referrals','wallet','level','missions','ranking','history','group')`);
-      case 'share_link': return one("SELECT COUNT(*) c FROM user_events WHERE user_id=? AND type IN ('share_link','referrals')");
-      case 'active_days': return one('SELECT COUNT(*) c FROM user_activity_days WHERE user_id=?');
-      case 'campaign_manual': return this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(mission.id, userId) ? mission.goal_target : 0;
-      case 'referrals': default: return this.validReferralCount(userId);
+      case 'deposit': return mission.goal_target > 1 ? c.depositSum : c.depositCount;
+      case 'profile': return c.verified;
+      case 'group': return c.group;
+      case 'explore': return c.explore;
+      case 'share_link': return c.shareLink;
+      case 'active_days': return c.activeDays;
+      case 'campaign_manual': return (c.done ? c.done.has(mission.id)
+        : Boolean(this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(mission.id, userId))) ? mission.goal_target : 0;
+      case 'referrals': default: return c.validReferrals;
     }
   }
   claimMission(userId, missionId) {
