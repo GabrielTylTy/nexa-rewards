@@ -33,10 +33,11 @@ class TelegramBot {
   menu() {
     return { inline_keyboard: [
       [{ text: '👤 Meu perfil', callback_data: 'profile' }, { text: '🎁 Minhas indicações', callback_data: 'referrals' }],
-      [{ text: '💼 Minha carteira', callback_data: 'wallet' }, { text: '🏦 Sacar dinheiro', callback_data: 'withdraw' }],
-      [{ text: '⭐ Meu nível', callback_data: 'level' }, { text: '🎯 Missões', callback_data: 'missions' }],
-      [{ text: '🏆 Ranking', callback_data: 'ranking' }, { text: '🧾 Histórico financeiro', callback_data: 'history' }],
-      [{ text: '👥 Grupo oficial', callback_data: 'group' }, { text: '🆘 Suporte', callback_data: 'support' }]
+      [{ text: '💼 Minha carteira', callback_data: 'wallet' }, { text: '💳 Depósito', callback_data: 'deposit' }],
+      [{ text: '🏦 Sacar dinheiro', callback_data: 'withdraw' }, { text: '⭐ Meu nível', callback_data: 'level' }],
+      [{ text: '🎯 Missões', callback_data: 'missions' }, { text: '🏆 Ranking', callback_data: 'ranking' }],
+      [{ text: '🧾 Histórico financeiro', callback_data: 'history' }, { text: '👥 Grupo oficial', callback_data: 'group' }],
+      [{ text: '🆘 Suporte', callback_data: 'support' }]
     ]};
   }
   backKeyboard(extraRows = []) { return { inline_keyboard: [...extraRows, [{ text: '⬅️ Menu principal', callback_data: 'menu' }]] }; }
