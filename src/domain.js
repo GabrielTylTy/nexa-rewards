@@ -334,8 +334,9 @@ class Domain {
     if (status === 'divergente' && user.receita_check_status !== 'divergente')
       this.alert(userId, 'identity_divergent', 'high', 'Dados de cadastro divergentes na conferência manual da Receita; saque bloqueado');
     this.audit(`user.receita_check.${status}`, 'user', userId, cleanNote || '');
-    if (status === 'conferido') this.notify(userId, 'identity_checked', '✅ Identidade conferida pelo administrador. Seus saques já podem ser aprovados.');
-    if (status === 'divergente') this.notify(userId, 'identity_divergent', '⚠️ Seus dados de cadastro divergiram na conferência e o saque está bloqueado até regularizar. Fale com o suporte.');
+    // Avisos de identificação/Receita somem após 5 segundos, como os de saque.
+    if (status === 'conferido') this.notify(userId, 'identity_checked', '✅ Identidade conferida pelo administrador. Seus saques já podem ser aprovados.', { deleteAfterMs: 5000 });
+    if (status === 'divergente') this.notify(userId, 'identity_divergent', '⚠️ Seus dados de cadastro divergiram na conferência e o saque está bloqueado até regularizar. Fale com o suporte.', { deleteAfterMs: 5000 });
     const u = this.userById(userId);
     return { id: u.id, identity_full_name: u.identity_full_name, identity_birth_date: u.identity_birth_date,
       cpf_last4: u.cpf_last4, receita_check_status: u.receita_check_status,
