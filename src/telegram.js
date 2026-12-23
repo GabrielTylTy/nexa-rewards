@@ -185,7 +185,7 @@ Recompensa: ${brl(info.reward_cents)} por indicação válida
 Indicações válidas: ${info.valid_referrals}/${info.referral_cap} neste nível (restam ${info.referrals_remaining})
 ${info.next ? `Próximo nível: ${info.next.name} (${brl(info.next.reward_cents)}) — faltam ${info.next.remaining} indicações válidas.` : '🏆 Você chegou ao último nível! Não será mais necessário depositar nada. Não há mais missões disponíveis e tudo que você ganhar por indicação vai direto para sua conta.'}
 Faixas de saque liberadas: ${a.bands} × ${brl(a.band_cents)} = ${brl(a.limit_cents)} (restante ${brl(a.remaining_cents)})
-${info.pending_request ? `⏳ Evolução para ${info.pending_request.to_level} aguardando aprovação manual.` : 'A evolução nunca é automática: ao cumprir a meta, solicite e aguarde aprovação manual.'}`;
+${info.pending_request ? `⏳ Evolução para ${info.pending_request.to_level} aguardando aprovação manual.` : 'Toque em ⬆️ Subir de nível para solicitar. A evolução nunca é automática: precisa cumprir a meta e aguardar aprovação manual.'}`;
   }
   groupText(user) {
     const g = this.domain.groupStatus();
@@ -417,12 +417,24 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     }
     if (action === 'check_channel') return this.checkChannel(chatId, user, cb);
     if (action === 'level' || action === 'request_level') {
-      if (action === 'request_level') this.domain.checkLevelEligibility(user.id);
+      let feedback = '';
+      if (action === 'request_level') {
+        try {
+          const r = this.domain.requestLevelUpgrade(user.id);
+          feedback = r.status === 'created'
+            ? `✅ <b>Solicitação enviada!</b> Sua subida para ${r.request.to_level} aguarda aprovação manual no painel do administrador. Você será avisado aqui.\n\n`
+            : r.status === 'pending'
+              ? `⏳ <b>Solicitação já enviada.</b> Sua subida para ${r.request.to_level} está aguardando aprovação manual. Você será avisado aqui.\n\n`
+              : r.status === 'max_level'
+                ? '🏆 Você já está no último nível.\n\n'
+                : `⚠️ <b>Ainda não dá para subir.</b> Faltam ${r.remaining} indicações válidas para o nível ${r.info.next.name} (meta: ${r.info.next.min}). Complete a meta e toque em Subir de nível de novo.\n\n`;
+        } catch (e) { feedback = `⚠️ ${esc(e.message)}\n\n`; }
+      }
       const info = this.domain.levelInfo(user.id);
       const rows = [];
-      if (info.next && info.eligible_referrals >= info.next.min && !info.pending_request)
-        rows.push([{ text: '⬆️ Solicitar evolução', callback_data: 'request_level' }]);
-      return this.screen(cb, this.levelText(user.id), { reply_markup: this.backKeyboard(rows) });
+      if (info.next)
+        rows.push([{ text: info.pending_request ? '⏳ Subir de nível — aguardando aprovação' : '⬆️ Subir de nível', callback_data: 'request_level' }]);
+      return this.screen(cb, feedback + this.levelText(user.id), { reply_markup: this.backKeyboard(rows) });
     }
     if (action === 'missions') {
       const rows = this.domain.listMissions(user.id).filter(m => m.active);

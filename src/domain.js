@@ -668,6 +668,21 @@ class Domain {
       next: next ? { name: next.name, min: next.min, reward_cents: next.reward_cents, remaining: Math.max(0, next.min - eligible) } : null,
       pending_request: pending, levels: LEVELS, withdrawal_allowance: this.withdrawalAllowance(userId) };
   }
+  // Botão "Subir de nível": cria a solicitação p/ o painel só quando os
+  // requisitos estão cumpridos; nunca duplica solicitação pendente.
+  requestLevelUpgrade(userId) {
+    const user = this.userById(userId);
+    if (!user) throw new Error('Usuário não encontrado');
+    if (user.status !== 'active') throw new Error('Conta bloqueada pelo administrador');
+    let info = this.levelInfo(userId);
+    if (!info.next) return { status: 'max_level', request: null, info };
+    if (info.pending_request) return { status: 'pending', request: info.pending_request, info };
+    if (info.eligible_referrals < info.next.min)
+      return { status: 'not_eligible', request: null, info, remaining: info.next.min - info.eligible_referrals };
+    const request = this.checkLevelEligibility(userId);
+    info = this.levelInfo(userId);
+    return { status: request ? 'created' : 'pending', request: request || info.pending_request, info };
+  }
   checkLevelEligibility(userId) {
     const info = this.levelInfo(userId);
     if (!info.next || info.eligible_referrals < info.next.min || info.pending_request) return null;
@@ -701,6 +716,7 @@ class Domain {
         this.notify(req.user_id, 'level_rejected', `Sua evolução para ${req.to_level} não foi aprovada: ${escHtml(String(note).slice(0, 300))}`);
       } else if (decision === 'review') {
         this.db.prepare("UPDATE level_requests SET status='review',admin_note=? WHERE id=?").run(note, id);
+        this.notify(req.user_id, 'level_review', `Sua evolução para ${req.to_level} está em revisão pelo administrador.${note ? ' ' + escHtml(String(note).slice(0, 300)) : ''}`);
       } else throw new Error('Decisão inválida');
       this.audit(`level.${decision}`, 'level_request', id, note);
       return this.db.prepare('SELECT * FROM level_requests WHERE id=?').get(id);
