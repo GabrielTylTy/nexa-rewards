@@ -20,7 +20,7 @@ const WITHDRAW_BAND_CENTS = 250;
 const DEFAULT_MISSIONS = [
   ['Bronze','Movimente sua carteira','Realize um depósito voluntário confirmado. Opcional: nunca é requisito para sacar ou evoluir.','deposit',1],
   ['Bronze','Complete seu perfil','Valide CPF e chave Pix no bot.','profile',1],
-  ['Bronze','Conheça a plataforma','Acesse pelo menos 3 áreas principais do bot.','explore',3],
+  ['Bronze','Entre no grupo oficial','Entre no grupo oficial pelo link do bot e confirme a participação para ganhar R$ 0,10.','group',1,10],
   ['Bronze','Primeiro convite','Abra/compartilhe seu link exclusivo de indicação.','share_link',1],
   ['Prata','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
   ['Prata','Convide novos participantes','Alcance 5 indicações válidas acumuladas.','referrals',5],
@@ -38,7 +38,7 @@ const DEFAULT_MISSIONS = [
   ['Elite','Rede consolidada','Alcance 50 indicações válidas acumuladas.','referrals',50],
   ['Elite','Fidelidade','Acesse o bot em 30 dias diferentes.','active_days',30],
   ['Elite','Desafio Elite','Conclua uma campanha especial com validação administrativa.','campaign_manual',1]
-].map(([level,title,description,goal_type,goal_target],i)=>({level,title,description,goal_type,goal_target,seed_key:`default:${level.toLowerCase()}:${i%4+1}`}));
+].map(([level,title,description,goal_type,goal_target,reward_cents=0],i)=>({level,title,description,goal_type,goal_target,reward_cents,seed_key:`default:${level.toLowerCase()}:${i%4+1}`}));
 const brl = cents => (Number(cents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const nowIso = () => new Date().toISOString();
 const hash = v => crypto.createHash('sha256').update(String(v)).digest('hex');
@@ -284,7 +284,7 @@ class Domain {
         `Limite de saque do nível ${allowance.level} atingido: ${allowance.bands} faixa(s) de ${brl(allowance.band_cents)} = ${brl(allowance.limit_cents)}; já usado (pago+pendente) ${brl(allowance.used_cents)}; restante ${brl(allowance.remaining_cents)}${allowance.next_level ? `. Nova faixa só após aprovação manual para ${allowance.next_level}` : ''}. Seu saldo não foi apagado.`);
       if (priorWithdrawals === 0) {
         if (validReferrals < initialReferrals) throw new Error(`Primeiro saque liberado após ${initialReferrals} indicações válidas`);
-        const initialCap = initialReferrals * this.settingInt('reward_cents');
+        const initialCap = WITHDRAW_BAND_CENTS;
         if (amount > initialCap) throw new Error(`Primeiro saque limitado a ${initialReferrals} indicações (${brl(initialCap)})`);
       }
       if (wallet.available_cents < amount) throw new Error('Saldo disponível insuficiente');
@@ -547,8 +547,9 @@ class Domain {
   seedDefaultMissions() {
     const stmt = this.db.prepare(`INSERT OR IGNORE INTO missions
       (title,description,reward_cents,period,goal_type,goal_target,level,seed_key,active)
-      VALUES(?,?,0,'special',?,?,?,?,1)`);
-    for (const m of DEFAULT_MISSIONS) stmt.run(m.title, m.description, m.goal_type, m.goal_target, m.level, m.seed_key);
+      VALUES(?,?,?,'special',?,?,?,?,1)`);
+    for (const m of DEFAULT_MISSIONS) stmt.run(m.title, m.description, m.reward_cents, m.goal_type, m.goal_target, m.level, m.seed_key);
+    this.db.prepare("UPDATE missions SET title=?,description=?,reward_cents=?,goal_type=?,goal_target=? WHERE seed_key='default:bronze:3'").run('Entre no grupo oficial','Entre no grupo oficial pelo link do bot e confirme a participação para ganhar R$ 0,10.',10,'group',1);
     return this.db.prepare('SELECT COUNT(*) c FROM missions WHERE seed_key IS NOT NULL').get().c;
   }
   upsertMission(m) {
@@ -556,7 +557,7 @@ class Domain {
     const reward = Number(m.reward_cents) || 0;
     if (reward > 0) this.assertCreditCap(reward);
     const level = LEVELS.some(l => l.name === m.level) ? m.level : 'Bronze';
-    const goalTypes = ['referrals','deposit','profile','explore','share_link','active_days','campaign_manual'];
+    const goalTypes = ['referrals','deposit','profile','explore','share_link','active_days','campaign_manual','group'];
     const goalType = goalTypes.includes(m.goal_type) ? m.goal_type : 'referrals';
     const vals = [m.title, m.description || null, reward, m.period || 'special', goalType,
       Math.max(1, Number(m.goal_target) || 1), m.starts_at || null, m.ends_at || null, m.image_url || null,
@@ -581,6 +582,7 @@ class Domain {
     switch (mission.goal_type) {
       case 'deposit': return one("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='paid'");
       case 'profile': return this.userById(userId)?.verified_at ? 1 : 0;
+      case 'group': return ['member','administrator','creator'].includes(this.userById(userId)?.group_member_status) ? 1 : 0;
       case 'explore': return one(`SELECT COUNT(DISTINCT type) c FROM user_events WHERE user_id=?
         AND type IN ('profile','referrals','wallet','level','missions','ranking','history','group')`);
       case 'share_link': return one("SELECT COUNT(*) c FROM user_events WHERE user_id=? AND type IN ('share_link','referrals')");
@@ -606,8 +608,7 @@ class Domain {
       if (!info.changes) return { status: 'already_completed' };
       if (m.reward_cents > 0) {
         this.assertCreditCap(m.reward_cents);
-        this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId);
-        this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão concluída: ${m.title} (saldo promocional)`);
+        if (m.goal_type === 'group') { this.db.prepare('UPDATE wallets SET available_cents=available_cents+?,total_rewards_cents=total_rewards_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'available', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão concluída: ${m.title}`); } else { this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão concluída: ${m.title} (saldo promocional)`); }
       }
       this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}${m.reward_cents ? ` • ${brl(m.reward_cents)} promocional` : ''}.`);
       return { status: 'completed', mission: m };
