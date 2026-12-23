@@ -82,15 +82,14 @@ test('seed idempotente das 20 missões por nível, critérios e campanha manual'
   const byKey = Object.fromEntries(domain.listMissions(a.id).map(m => [m.seed_key, m]));
   assert.equal(byKey['default:bronze:1'].goal_type, 'deposit'); // opcional
   domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  assert.throws(() => domain.claimMission(a.id, byKey['default:bronze:2'].id), /depósito de R\$ 10/);
+  const dep0 = domain.createDeposit(a.id, 1000); domain.attachDepositProvider(dep0.id, 'dep-mission'); domain.confirmDepositByProviderPayment('dep-mission', 1000);
+  assert.equal(domain.claimMission(a.id, byKey['default:bronze:1'].id).status, 'completed');
   assert.equal(domain.claimMission(a.id, byKey['default:bronze:2'].id).status, 'completed');
   domain.recordGroupCheck(a.id, { groupId: '-1001', status: 'member', isMember: true }); domain.recordEvent(a.id, 'referrals');
   assert.equal(domain.claimMission(a.id, byKey['default:bronze:3'].id).status, 'completed');
   assert.equal(domain.claimMission(a.id, byKey['default:bronze:4'].id).status, 'completed');
   assert.throws(() => domain.claimMission(a.id, byKey['default:prata:2'].id), /nível Prata/);
-  assert.throws(() => domain.claimMission(a.id, byKey['default:bronze:1'].id), /Meta da missão/);
-  const dep = domain.createDeposit(a.id, 100); domain.attachDepositProvider(dep.id, 'dep-mission');
-  domain.confirmDepositByProviderPayment('dep-mission', 100);
-  assert.equal(domain.claimMission(a.id, byKey['default:bronze:1'].id).status, 'completed');
   // campanha manual: usuário não se autovalida; admin valida
   const camp = domain.upsertMission({ title: 'Campanha teste', level: 'Bronze', goal_type: 'campaign_manual', goal_target: 1 });
   assert.throws(() => domain.claimMission(a.id, camp.id), /validação do administrador/);
