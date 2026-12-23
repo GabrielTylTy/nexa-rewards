@@ -208,7 +208,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
         }
         const payment = await this.mp.createPixPayment({ depositId: deposit.id, amountCents: amount });
         this.domain.attachDepositProvider(deposit.id, payment.id, payment.qr_code, payment.qr_code_base64, payment.ticket_url);
-        const caption = `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${payment.qr_code || ''}</code>\n\nA confirmação é automática pelo Mercado Pago. Depois de pagar, toque em Minha carteira para atualizar.`; const kb = { reply_markup: this.backKeyboard([[{ text: '📋 Copiar chave Pix', copy_text: { text: payment.qr_code || '' } }], [{ text: '✅ Já paguei', callback_data: 'wallet' }, { text: '💼 Minha carteira', callback_data: 'wallet' }]]) }; try { const photo = await this.sendPhotoBase64(msg.chat.id, payment.qr_code_base64, caption, kb); if (photo) return photo; } catch {} return this.send(msg.chat.id, caption, kb);
+        const caption = `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${payment.qr_code || ''}</code>\n\nA confirmação é automática pelo Mercado Pago. Depois de pagar, toque em Minha carteira para atualizar.`; const kb = { reply_markup: this.backKeyboard([[{ text: '📋 Copiar chave Pix', copy_text: { text: payment.qr_code || '' } }], [{ text: '✅ Já paguei', callback_data: 'paid_check' }, { text: '💼 Minha carteira', callback_data: 'wallet' }]]) }; try { const photo = await this.sendPhotoBase64(msg.chat.id, payment.qr_code_base64, caption, kb); if (photo) return photo; } catch {} return this.send(msg.chat.id, caption, kb);
       }
     } catch (e) {
       this.states.delete(key);
@@ -262,6 +262,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     ]) });
     if (action === 'referrals' || action === 'invite' || action === 'link')
       return this.send(chatId, this.referralsText(user), { reply_markup: this.backKeyboard() });
+    if (action === 'paid_check') { const before=this.domain.wallet(user.id).deposit_cents; await this.syncDeposits(user.id); const after=this.domain.wallet(user.id).deposit_cents; if (after<=before) return this.send(chatId, '⏳ Pagamento ainda não confirmado pelo Mercado Pago. Nenhum saldo foi creditado. Se já pagou, aguarde alguns segundos e toque em Já paguei novamente.', { reply_markup: this.backKeyboard([[{ text: '✅ Já paguei', callback_data: 'paid_check' }]]) }); return this.send(chatId, this.walletText(user.id), { reply_markup: this.backKeyboard() }); }
     if (action === 'wallet' || action === 'earnings') { await this.syncDeposits(user.id); return this.send(chatId, this.walletText(user.id), { reply_markup: this.backKeyboard([
       [{ text: '💳 Depósito', callback_data: 'deposit' }, { text: '🏦 Sacar dinheiro', callback_data: 'withdraw' }],
       [{ text: '🧾 Histórico financeiro', callback_data: 'history' }]
