@@ -5,9 +5,9 @@ const { tx } = require('./db');
 const DEFAULTS = {
   reward_cents: '50', campaign_budget_cents: '0',
   min_withdraw_cents: '250', max_withdraw_cents: '250',
-  initial_withdrawal_referrals: '5', retention_hours: '24',
-  max_credit_entry_cents: '2500', cashback_percent: '0', cashback_budget_cents: '0',
-  channel_id: '', support_username: ''
+  initial_withdrawal_referrals: '5', withdraw_fee_bps: '2500', retention_hours: '24',
+  max_credit_entry_cents: '2500',
+  channel_id: '', support_username: '', group_id: '', group_link: '', group_name: 'Grupo oficial'
 };
 const LEVELS = [
   { name: 'Bronze', min: 1, reward_cents: 50 },
@@ -16,6 +16,29 @@ const LEVELS = [
   { name: 'Diamante', min: 61, reward_cents: 200 },
   { name: 'Elite', min: 101, reward_cents: 250 }
 ];
+const WITHDRAW_BAND_CENTS = 250;
+const DEFAULT_MISSIONS = [
+  ['Bronze','Movimente sua carteira','Realize um depósito voluntário confirmado. Opcional: nunca é requisito para sacar ou evoluir.','deposit',1],
+  ['Bronze','Complete seu perfil','Valide CPF e chave Pix no bot.','profile',1],
+  ['Bronze','Conheça a plataforma','Acesse pelo menos 3 áreas principais do bot.','explore',3],
+  ['Bronze','Primeiro convite','Abra/compartilhe seu link exclusivo de indicação.','share_link',1],
+  ['Prata','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Prata','Convide novos participantes','Alcance 5 indicações válidas acumuladas.','referrals',5],
+  ['Prata','Presença diária','Acesse o bot em 5 dias diferentes.','active_days',5],
+  ['Prata','Missão de comunidade','Participe de uma campanha oficial validada pelo administrador.','campaign_manual',1],
+  ['Ouro','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Ouro','Expanda sua rede','Alcance 15 indicações válidas acumuladas.','referrals',15],
+  ['Ouro','Consistência','Acesse o bot em 10 dias diferentes.','active_days',10],
+  ['Ouro','Desafio especial','Conclua uma campanha validada pelo administrador.','campaign_manual',1],
+  ['Diamante','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Diamante','Comunidade ativa','Alcance 30 indicações válidas acumuladas.','referrals',30],
+  ['Diamante','Participação contínua','Acesse o bot em 15 dias diferentes.','active_days',15],
+  ['Diamante','Desafio Diamante','Conclua uma missão especial validada pelo administrador.','campaign_manual',1],
+  ['Elite','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Elite','Rede consolidada','Alcance 50 indicações válidas acumuladas.','referrals',50],
+  ['Elite','Fidelidade','Acesse o bot em 30 dias diferentes.','active_days',30],
+  ['Elite','Desafio Elite','Conclua uma campanha especial com validação administrativa.','campaign_manual',1]
+].map(([level,title,description,goal_type,goal_target],i)=>({level,title,description,goal_type,goal_target,seed_key:`default:${level.toLowerCase()}:${i%4+1}`}));
 const brl = cents => (Number(cents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const nowIso = () => new Date().toISOString();
 const hash = v => crypto.createHash('sha256').update(String(v)).digest('hex');
@@ -48,17 +71,21 @@ class Domain {
     for (const [k, v] of Object.entries(DEFAULTS)) this.setSettingIfAbsent(k, env[k.toUpperCase()] ?? v);
     if (env.TELEGRAM_CHANNEL_ID) this.setSettingIfAbsent('channel_id', env.TELEGRAM_CHANNEL_ID);
     if (env.SUPPORT_USERNAME) this.setSettingIfAbsent('support_username', env.SUPPORT_USERNAME);
+    if (env.TELEGRAM_GROUP_ID) this.setSettingIfAbsent('group_id', env.TELEGRAM_GROUP_ID);
+    if (env.TELEGRAM_GROUP_LINK) this.setSettingIfAbsent('group_link', env.TELEGRAM_GROUP_LINK);
+    if (env.TELEGRAM_GROUP_NAME) this.setSettingIfAbsent('group_name', env.TELEGRAM_GROUP_NAME);
+    this.seedDefaultMissions();
   }
   setSettingIfAbsent(k, v) { this.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(k, String(v)); }
   setting(k) { return this.db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value ?? DEFAULTS[k] ?? ''; }
   settingInt(k) { return Number.parseInt(this.setting(k), 10) || 0; }
   settings() { return Object.fromEntries(this.db.prepare('SELECT key,value FROM settings').all().map(r => [r.key, r.value])); }
   updateSettings(patch) {
-    const allowed = ['reward_cents','campaign_budget_cents','min_withdraw_cents','max_withdraw_cents','initial_withdrawal_referrals','retention_hours','max_credit_entry_cents','cashback_percent','cashback_budget_cents','channel_id','group_id','group_link','support_username'];
+    const allowed = ['reward_cents','campaign_budget_cents','min_withdraw_cents','max_withdraw_cents','initial_withdrawal_referrals','withdraw_fee_bps','retention_hours','max_credit_entry_cents','channel_id','group_id','group_link','group_name','support_username'];
     return tx(this.db, () => {
       for (const k of allowed) if (patch[k] !== undefined) {
         let v = String(patch[k]).trim();
-        if (k.endsWith('_cents') || k === 'retention_hours' || k === 'initial_withdrawal_referrals' || k === 'cashback_percent') {
+        if (k.endsWith('_cents') || k === 'retention_hours' || k === 'initial_withdrawal_referrals' || k === 'withdraw_fee_bps') {
           if (!/^\d+$/.test(v)) throw new Error(`Valor inválido: ${k}`);
         }
         this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, v);
@@ -78,6 +105,29 @@ class Domain {
   userByTelegram(id) { return this.db.prepare('SELECT * FROM users WHERE telegram_id=?').get(String(id)); }
   userById(id) { return this.db.prepare('SELECT * FROM users WHERE id=?').get(id); }
   wallet(userId) { return this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(userId); }
+  touchActivity(userId) { this.db.prepare("INSERT OR IGNORE INTO user_activity_days(user_id,day) VALUES(?,date('now'))").run(userId); }
+  recordEvent(userId, type) { this.touchActivity(userId); this.db.prepare('INSERT INTO user_events(user_id,type) VALUES(?,?)').run(userId, String(type).slice(0,80)); }
+  recordGroupCheck(userId, { groupId = null, status = null, isMember = null, error = null } = {}) {
+    const info = this.db.prepare('INSERT INTO group_membership_checks(user_id,group_id,status,is_member,error) VALUES(?,?,?,?,?)')
+      .run(userId || null, groupId ? String(groupId) : null, status, isMember == null ? null : (isMember ? 1 : 0), error ? String(error).slice(0,500) : null);
+    if (userId) this.db.prepare("UPDATE users SET group_member_status=?,group_last_checked_at=datetime('now') WHERE id=?")
+      .run(error ? 'error' : status, userId);
+    return this.db.prepare('SELECT * FROM group_membership_checks WHERE id=?').get(Number(info.lastInsertRowid));
+  }
+  groupStatus() {
+    const last = this.db.prepare('SELECT * FROM group_membership_checks ORDER BY id DESC LIMIT 1').get() || null;
+    const counts = this.db.prepare(`SELECT
+      SUM(CASE WHEN group_member_status IN ('creator','administrator','member','restricted') THEN 1 ELSE 0 END) members,
+      SUM(CASE WHEN group_member_status IN ('left','kicked') THEN 1 ELSE 0 END) non_members,
+      SUM(CASE WHEN group_member_status IS NULL OR group_member_status='error' THEN 1 ELSE 0 END) unknown
+      FROM users`).get();
+    const groupId = this.setting('group_id') || '';
+    return { group_id: groupId || null, group_link: this.setting('group_link') || '', group_name: this.setting('group_name') || 'Grupo oficial',
+      integration_status: groupId ? 'configured' : 'missing_group_id', last_checked_at: last?.checked_at || null,
+      last_status: last?.status || null, last_error: last?.error || null,
+      members: counts.members || 0, non_members: counts.non_members || 0, unknown: counts.unknown || 0,
+      recent_checks: this.db.prepare(`SELECT g.*,u.username,u.telegram_id FROM group_membership_checks g LEFT JOIN users u ON u.id=g.user_id ORDER BY g.id DESC LIMIT 50`).all() };
+  }
 
   registerUser({ telegramId, username = null, firstName = null, lastName = null, languageCode = null, photoUrl = null, referralCode = null, origin = null }) {
     return tx(this.db, () => {
@@ -85,6 +135,7 @@ class Domain {
       if (user) {
         this.db.prepare("UPDATE users SET username=COALESCE(?,username),first_name=COALESCE(?,first_name),last_name=COALESCE(?,last_name),language_code=COALESCE(?,language_code),photo_url=COALESCE(?,photo_url),last_activity_at=datetime('now'),updated_at=datetime('now') WHERE id=?")
           .run(username, firstName, lastName, languageCode, photoUrl, user.id);
+        this.touchActivity(user.id);
         return { user: this.userById(user.id), created: false, referral: null };
       }
       let referrer = null;
@@ -94,6 +145,7 @@ class Domain {
         .run(String(telegramId), username, firstName, lastName, languageCode, photoUrl, code, referrer?.id ?? null, origin || (referralCode ? 'referral_link' : 'direct'));
       const id = Number(info.lastInsertRowid);
       this.db.prepare('INSERT INTO wallets(user_id) VALUES(?)').run(id);
+      this.touchActivity(id);
       let referral = null;
       if (referrer) {
         if (referrer.id === id) this.alert(id, 'self_referral', 'high', 'Autoindicação bloqueada');
@@ -199,6 +251,20 @@ class Domain {
     });
   }
 
+  withdrawalAllowance(userId) {
+    const user = this.userById(userId);
+    const idx = Math.max(0, LEVELS.findIndex(l => l.name === (user?.level || 'Bronze')));
+    const bands = idx + 1, limit = bands * WITHDRAW_BAND_CENTS;
+    const row = this.db.prepare(`SELECT
+      COALESCE(SUM(CASE WHEN status='paid' THEN amount_cents ELSE 0 END),0) paid_cents,
+      COALESCE(SUM(CASE WHEN status IN ('pending_manual','in_analysis','approved_pending_payout','payment_processing','payment_failed') THEN amount_cents ELSE 0 END),0) pending_cents
+      FROM withdrawals WHERE user_id=?`).get(userId);
+    const used = row.paid_cents + row.pending_cents;
+    return { level: LEVELS[idx].name, bands, band_cents: WITHDRAW_BAND_CENTS, limit_cents: limit,
+      paid_cents: row.paid_cents, pending_cents: row.pending_cents, used_cents: used,
+      remaining_cents: Math.max(0, limit - used), fee_bps: this.settingInt('withdraw_fee_bps'),
+      next_level: LEVELS[idx + 1]?.name || null };
+  }
   requestWithdrawal(userId, amountCents) {
     this.releaseMaturedRewards();
     const amount = Number(amountCents);
@@ -213,20 +279,24 @@ class Domain {
       const initialReferrals = this.settingInt('initial_withdrawal_referrals');
       const maxWithdraw = this.settingInt('max_withdraw_cents');
       if (maxWithdraw > 0 && amount > maxWithdraw) throw new Error(`Teto de saque de ${brl(maxWithdraw)} por solicitação`);
+      const allowance = this.withdrawalAllowance(userId);
+      if (amount > allowance.remaining_cents) throw new Error(
+        `Limite de saque do nível ${allowance.level} atingido: ${allowance.bands} faixa(s) de ${brl(allowance.band_cents)} = ${brl(allowance.limit_cents)}; já usado (pago+pendente) ${brl(allowance.used_cents)}; restante ${brl(allowance.remaining_cents)}${allowance.next_level ? `. Nova faixa só após aprovação manual para ${allowance.next_level}` : ''}. Seu saldo não foi apagado.`);
       if (priorWithdrawals === 0) {
         if (validReferrals < initialReferrals) throw new Error(`Primeiro saque liberado após ${initialReferrals} indicações válidas`);
         const initialCap = initialReferrals * this.settingInt('reward_cents');
         if (amount > initialCap) throw new Error(`Primeiro saque limitado a ${initialReferrals} indicações (${brl(initialCap)})`);
       }
       if (wallet.available_cents < amount) throw new Error('Saldo disponível insuficiente');
-      const pending = this.db.prepare("SELECT id FROM withdrawals WHERE user_id=? AND status IN ('pending_manual','approved_pending_payout')").get(userId);
+      const pending = this.db.prepare("SELECT id FROM withdrawals WHERE user_id=? AND status IN ('pending_manual','in_analysis','approved_pending_payout','payment_processing')").get(userId);
       if (pending) throw new Error('Já existe um saque pendente');
       this.db.prepare('UPDATE wallets SET available_cents=available_cents-?,blocked_cents=blocked_cents+? WHERE user_id=?').run(amount, amount, userId);
-      const info = this.db.prepare(`INSERT INTO withdrawals(user_id,amount_cents,cpf_last4,pix_key,pix_key_type,risk_score)
-        VALUES(?,?,?,?,?,?)`).run(userId, amount, user.cpf_last4, user.pix_key, user.pix_key_type, user.risk_score);
+      const fee = Math.round(amount * this.settingInt('withdraw_fee_bps') / 10000); const net = amount - fee;
+      const info = this.db.prepare(`INSERT INTO withdrawals(user_id,amount_cents,fee_cents,net_amount_cents,cpf_last4,pix_key,pix_key_type,risk_score)
+        VALUES(?,?,?,?,?,?,?,?)`).run(userId, amount, fee, net, user.cpf_last4, user.pix_key, user.pix_key_type, user.risk_score);
       const id = Number(info.lastInsertRowid);
       this.ledger(userId, 'withdrawal_hold', 'blocked', -amount, 'withdrawal', id, `withdrawal-hold:${id}`, 'Saque solicitado — aguardando aprovação manual');
-      this.notify(userId, 'withdrawal_requested', `Saque #${id} de ${brl(amount)} aguardando análise manual.`);
+      this.notify(userId, 'withdrawal_requested', `Saque #${id} de ${brl(amount)} (taxa ${brl(fee)}, líquido ${brl(net)}) aguardando análise manual.`);
       return this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id);
     });
   }
@@ -290,8 +360,12 @@ class Domain {
       SUM(CASE WHEN status='validated' THEN 1 ELSE 0 END) valid,
       SUM(CASE WHEN status IN ('pending_channel','pending_budget') THEN 1 ELSE 0 END) pending
       FROM referrals WHERE referrer_id=?`).get(userId);
-    return { user: { ...user, cpf_hash: undefined }, wallet, referrals: refs, level: this.levelInfo(userId),
+    return { user: { ...user, cpf_hash: undefined }, wallet, referrals: refs, level: this.levelInfo(userId), withdrawal_allowance: this.withdrawalAllowance(userId),
       campaign_available_cents: this.campaignAvailableCents(), settings: this.settings() };
+  }
+  referralHistory(userId, limit = 20) {
+    return this.db.prepare(`SELECT r.*,u.username referred_username,u.first_name referred_first_name,u.created_at referred_created_at
+      FROM referrals r JOIN users u ON u.id=r.referred_id WHERE r.referrer_id=? ORDER BY r.id DESC LIMIT ?`).all(userId, limit);
   }
   history(userId, limit = 30) {
     return this.db.prepare('SELECT * FROM wallet_transactions WHERE user_id=? ORDER BY id DESC LIMIT ?').all(userId, limit);
@@ -322,26 +396,26 @@ class Domain {
       campaign_committed_cents: this.campaignCommittedCents(),
       campaign_available_cents: this.campaignAvailableCents(),
       level_requests_pending: one("SELECT COUNT(*) c FROM level_requests WHERE status IN ('pending','review')").c,
-      orders: one('SELECT COUNT(*) c FROM orders').c,
-      orders_paid_cents: one("SELECT COALESCE(SUM(total_cents),0) s FROM orders WHERE status IN ('paid','preparing','shipped','completed')").s,
-      products_active: one('SELECT COUNT(*) c FROM products WHERE active=1').c,
       missions_active: one('SELECT COUNT(*) c FROM missions WHERE active=1').c,
+      group: (() => { const g = this.groupStatus(); return { integration_status: g.integration_status, group_name: g.group_name,
+        group_id_configured: Boolean(g.group_id), members: g.members, non_members: g.non_members, unknown: g.unknown, last_checked_at: g.last_checked_at }; })(),
       campaigns_active: one('SELECT COUNT(*) c FROM campaigns WHERE active=1').c,
       settings: this.settings()
     };
   }
   adminUsers(q = '') {
     const like = `%${q}%`;
-    return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,
+    return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,
       w.available_cents,w.pending_cents,w.blocked_cents,w.deposit_cents,w.total_rewards_cents,w.total_withdrawn_cents
       FROM users u JOIN wallets w ON w.user_id=u.id
       WHERE u.username LIKE ? OR u.first_name LIKE ? OR u.telegram_id LIKE ? OR u.cpf_last4 LIKE ?
       ORDER BY u.id DESC LIMIT 200`).all(like, like, like, like);
   }
   adminWithdrawals() {
-    return this.db.prepare(`SELECT w.*,u.username,u.first_name,u.telegram_id,u.risk_score AS user_risk,
+    const rows = this.db.prepare(`SELECT w.*,u.username,u.first_name,u.telegram_id,u.level,u.risk_score AS user_risk,u.group_member_status,u.group_last_checked_at,
       (SELECT COUNT(*) FROM referrals r WHERE r.referrer_id=u.id AND r.status='validated') valid_referrals
       FROM withdrawals w JOIN users u ON u.id=w.user_id ORDER BY w.id DESC LIMIT 200`).all();
+    return rows.map(w => ({ ...w, withdrawal_allowance: this.withdrawalAllowance(w.user_id) }));
   }
   adminReferrals() {
     return this.db.prepare(`SELECT r.*,a.username referrer_username,b.username referred_username
@@ -372,7 +446,7 @@ class Domain {
     const pending = this.db.prepare("SELECT * FROM level_requests WHERE user_id=? AND status IN ('pending','review') ORDER BY id DESC").get(userId) || null;
     return { current: current.name, reward_cents: this.levelRewardCents(userId), valid_referrals: valid,
       next: next ? { name: next.name, min: next.min, reward_cents: next.reward_cents, remaining: Math.max(0, next.min - valid) } : null,
-      pending_request: pending, levels: LEVELS };
+      pending_request: pending, levels: LEVELS, withdrawal_allowance: this.withdrawalAllowance(userId) };
   }
   checkLevelEligibility(userId) {
     const info = this.levelInfo(userId);
@@ -397,7 +471,7 @@ class Domain {
       if (decision === 'approve') {
         this.db.prepare("UPDATE level_requests SET status='approved',admin_note=?,decided_at=datetime('now') WHERE id=?").run(note, id);
         this.db.prepare('UPDATE users SET level=? WHERE id=?').run(req.to_level, req.user_id);
-        this.notify(req.user_id, 'level_approved', `Parabéns! Seu nível ${req.to_level} foi aprovado manualmente.`);
+        this.notify(req.user_id, 'level_approved', `Parabéns! Seu nível ${req.to_level} foi aprovado manualmente e liberou mais uma faixa de saque de ${brl(WITHDRAW_BAND_CENTS)}.`);
       } else if (decision === 'reject') {
         if (!note) throw new Error('Rejeitar evolução exige justificativa');
         this.db.prepare("UPDATE level_requests SET status='rejected',admin_note=?,decided_at=datetime('now') WHERE id=?").run(note, id);
@@ -422,7 +496,7 @@ class Domain {
     return tx(this.db, () => {
       const key = idempotencyKey || `promo:${userId}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
       if (this.db.prepare('SELECT id FROM wallet_transactions WHERE idempotency_key=?').get(key)) return { status: 'duplicate' };
-      const bucket = type === 'cashback' ? 'cashback' : type === 'store_credit' ? 'store_credit' : 'promo';
+      if (type !== 'promo') throw new Error('Tipo de crédito promocional inválido'); const bucket = 'promo';
       this.db.prepare(`UPDATE wallets SET ${bucket}_cents=${bucket}_cents+?, total_promo_cents=total_promo_cents+? WHERE user_id=?`).run(amount, amount, userId);
       this.ledger(userId, type, bucket, amount, 'promo', null, key, description);
       this.notify(userId, type, `${description}: ${brl(amount)} em saldo promocional (não sacável).`);
@@ -454,13 +528,12 @@ class Domain {
     if (!user) return null;
     const q = (sql, ...a) => this.db.prepare(sql).all(...a);
     return {
-      user: { ...user, cpf_hash: undefined }, wallet: this.wallet(userId), level: this.levelInfo(userId),
+      user: { ...user, cpf_hash: undefined }, wallet: this.wallet(userId), level: this.levelInfo(userId), withdrawal_allowance: this.withdrawalAllowance(userId), group_checks: q('SELECT * FROM group_membership_checks WHERE user_id=? ORDER BY id DESC LIMIT 20', userId),
       referrals: q(`SELECT r.*,b.username referred_username FROM referrals r JOIN users b ON b.id=r.referred_id WHERE r.referrer_id=? ORDER BY r.id DESC LIMIT 100`, userId),
       referred_by_user: user.referred_by ? this.userById(user.referred_by) : null,
       transactions: this.history(userId, 100),
       deposits: q('SELECT * FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 50', userId),
       withdrawals: q('SELECT * FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 50', userId),
-      orders: q('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 50', userId),
       missions: q(`SELECT mc.*,m.title FROM mission_completions mc JOIN missions m ON m.id=mc.mission_id WHERE mc.user_id=? ORDER BY mc.id DESC`, userId),
       fraud_alerts: q('SELECT * FROM fraud_alerts WHERE user_id=? ORDER BY id DESC LIMIT 50', userId),
       notifications: q('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50', userId),
@@ -468,197 +541,66 @@ class Domain {
     };
   }
 
-  // ---------- Loja ----------
-  upsertCategory({ id = null, name, active = 1 }) {
-    if (!name) throw new Error('Nome da categoria obrigatório');
-    if (id) { this.db.prepare('UPDATE categories SET name=?,active=? WHERE id=?').run(name, active ? 1 : 0, id); }
-    else { const r = this.db.prepare('INSERT INTO categories(name,active) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET active=excluded.active').run(name, active ? 1 : 0); id = Number(r.lastInsertRowid) || this.db.prepare('SELECT id FROM categories WHERE name=?').get(name).id; }
-    this.audit('category.upsert', 'category', id, name);
-    return this.db.prepare('SELECT * FROM categories WHERE id=?').get(id);
-  }
-  listCategories() { return this.db.prepare('SELECT * FROM categories ORDER BY name').all(); }
-  upsertProduct(p) {
-    const price = Number(p.price_cents);
-    if (!p.name || !Number.isInteger(price) || price < 0) throw new Error('Produto inválido');
-    const vals = [p.category_id || null, p.name, p.description || null, p.image_url || null, price,
-      Math.max(0, Number(p.stock) || 0), p.kind === 'digital' ? 'digital' : 'physical',
-      p.digital_content || null, p.featured ? 1 : 0, p.active === 0 || p.active === false ? 0 : 1];
-    let id = p.id;
-    if (id) this.db.prepare(`UPDATE products SET category_id=?,name=?,description=?,image_url=?,price_cents=?,stock=?,kind=?,digital_content=?,featured=?,active=? WHERE id=?`).run(...vals, id);
-    else id = Number(this.db.prepare(`INSERT INTO products(category_id,name,description,image_url,price_cents,stock,kind,digital_content,featured,active) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(...vals).lastInsertRowid);
-    this.audit('product.upsert', 'product', id, p.name);
-    return this.db.prepare('SELECT * FROM products WHERE id=?').get(id);
-  }
-  listProducts({ activeOnly = true, categoryId = null, search = '' } = {}) {
-    let sql = `SELECT p.*,c.name category_name,
-      (SELECT COALESCE(SUM(oi.quantity),0) FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE oi.product_id=p.id AND o.status IN ('paid','preparing','shipped','completed')) sold
-      FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE 1=1`;
-    const args = [];
-    if (activeOnly) sql += ' AND p.active=1';
-    if (categoryId) { sql += ' AND p.category_id=?'; args.push(categoryId); }
-    if (search) { sql += ' AND p.name LIKE ?'; args.push(`%${search}%`); }
-    return this.db.prepare(sql + ' ORDER BY p.featured DESC,sold DESC,p.id DESC LIMIT 200').all(...args);
-  }
-  cart(userId) {
-    const items = this.db.prepare(`SELECT ci.quantity,p.* FROM cart_items ci JOIN products p ON p.id=ci.product_id WHERE ci.user_id=?`).all(userId);
-    const subtotal = items.reduce((s, i) => s + i.price_cents * i.quantity, 0);
-    return { items, subtotal_cents: subtotal };
-  }
-  addToCart(userId, productId, quantity = 1) {
-    const product = this.db.prepare('SELECT * FROM products WHERE id=? AND active=1').get(productId);
-    if (!product) throw new Error('Produto não encontrado');
-    const qty = Math.max(1, Number(quantity) || 1);
-    const current = this.db.prepare('SELECT quantity FROM cart_items WHERE user_id=? AND product_id=?').get(userId, productId)?.quantity || 0;
-    if (product.kind === 'physical' && current + qty > product.stock) throw new Error('Estoque insuficiente');
-    this.db.prepare(`INSERT INTO cart_items(user_id,product_id,quantity) VALUES(?,?,?)
-      ON CONFLICT(user_id,product_id) DO UPDATE SET quantity=quantity+excluded.quantity`).run(userId, productId, qty);
-    return this.cart(userId);
-  }
-  removeFromCart(userId, productId) {
-    this.db.prepare('DELETE FROM cart_items WHERE user_id=? AND product_id=?').run(userId, productId);
-    return this.cart(userId);
-  }
-  upsertCoupon(c) {
-    if (!c.code) throw new Error('Código do cupom obrigatório');
-    const vals = [String(c.code).toUpperCase(), Number(c.discount_percent) || 0, Number(c.discount_cents) || 0,
-      Number(c.min_order_cents) || 0, c.max_uses || null, c.starts_at || null, c.ends_at || null,
-      c.active === 0 || c.active === false ? 0 : 1];
-    let id = c.id;
-    if (id) this.db.prepare('UPDATE coupons SET code=?,discount_percent=?,discount_cents=?,min_order_cents=?,max_uses=?,starts_at=?,ends_at=?,active=? WHERE id=?').run(...vals, id);
-    else id = Number(this.db.prepare('INSERT INTO coupons(code,discount_percent,discount_cents,min_order_cents,max_uses,starts_at,ends_at,active) VALUES(?,?,?,?,?,?,?,?)').run(...vals).lastInsertRowid);
-    this.audit('coupon.upsert', 'coupon', id, vals[0]);
-    return this.db.prepare('SELECT * FROM coupons WHERE id=?').get(id);
-  }
-  listCoupons() { return this.db.prepare('SELECT * FROM coupons ORDER BY id DESC').all(); }
-  validateCoupon(code, subtotalCents) {
-    if (!code) return { discount_cents: 0, coupon: null };
-    const coupon = this.db.prepare('SELECT * FROM coupons WHERE code=? AND active=1').get(String(code).toUpperCase());
-    if (!coupon) throw new Error('Cupom inválido');
-    const now = new Date().toISOString();
-    if (coupon.starts_at && now < coupon.starts_at) throw new Error('Cupom ainda não vigente');
-    if (coupon.ends_at && now > coupon.ends_at) throw new Error('Cupom expirado');
-    if (coupon.max_uses && coupon.used_count >= coupon.max_uses) throw new Error('Cupom esgotado');
-    if (subtotalCents < coupon.min_order_cents) throw new Error('Pedido abaixo do mínimo do cupom');
-    let discount = Math.floor(subtotalCents * (coupon.discount_percent || 0) / 100) + (coupon.discount_cents || 0);
-    discount = Math.min(discount, subtotalCents);
-    return { discount_cents: discount, coupon };
-  }
-  checkout(userId, { couponCode = null, shippingCents = 0, address = null } = {}) {
-    return tx(this.db, () => {
-      const { items, subtotal_cents } = this.cart(userId);
-      if (!items.length) throw new Error('Carrinho vazio');
-      for (const i of items) if (i.kind === 'physical' && i.quantity > i.stock) throw new Error(`Estoque insuficiente: ${i.name}`);
-      const { discount_cents, coupon } = this.validateCoupon(couponCode, subtotal_cents);
-      const shipping = Math.max(0, Number(shippingCents) || 0);
-      const total = Math.max(0, subtotal_cents - discount_cents + shipping);
-      const info = this.db.prepare(`INSERT INTO orders(user_id,subtotal_cents,discount_cents,shipping_cents,total_cents,coupon_code,address)
-        VALUES(?,?,?,?,?,?,?)`).run(userId, subtotal_cents, discount_cents, shipping, total, coupon?.code || null, address);
-      const orderId = Number(info.lastInsertRowid);
-      for (const i of items) {
-        this.db.prepare('INSERT INTO order_items(order_id,product_id,name,price_cents,quantity) VALUES(?,?,?,?,?)')
-          .run(orderId, i.id, i.name, i.price_cents, i.quantity);
-        if (i.kind === 'physical') this.db.prepare('UPDATE products SET stock=stock-? WHERE id=?').run(i.quantity, i.id);
-      }
-      if (coupon) {
-        this.db.prepare('UPDATE coupons SET used_count=used_count+1 WHERE id=?').run(coupon.id);
-        this.db.prepare('INSERT INTO coupon_redemptions(coupon_id,user_id,order_id) VALUES(?,?,?)').run(coupon.id, userId, orderId);
-      }
-      this.db.prepare('DELETE FROM cart_items WHERE user_id=?').run(userId);
-      this.notify(userId, 'order_created', `Pedido #${orderId} criado: ${brl(total)} aguardando pagamento Pix.`);
-      return this.getOrder(orderId);
-    });
-  }
-  getOrder(id) {
-    const order = this.db.prepare('SELECT * FROM orders WHERE id=?').get(id);
-    if (!order) return null;
-    order.items = this.db.prepare('SELECT * FROM order_items WHERE order_id=?').all(id);
-    return order;
-  }
-  userOrders(userId) { return this.db.prepare('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 50').all(userId); }
-  adminOrders() { return this.db.prepare(`SELECT o.*,u.username,u.first_name,u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 200`).all(); }
-  attachOrderProvider(id, providerPaymentId, qrCode, qrBase64, ticketUrl) {
-    this.db.prepare('UPDATE orders SET provider_payment_id=?,qr_code=?,qr_code_base64=?,ticket_url=? WHERE id=?')
-      .run(String(providerPaymentId), qrCode || null, qrBase64 || null, ticketUrl || null, id);
-    return this.getOrder(id);
-  }
-  confirmOrderByProviderPayment(providerPaymentId, paidAmountCents) {
-    return tx(this.db, () => {
-      const o = this.db.prepare('SELECT * FROM orders WHERE provider_payment_id=?').get(String(providerPaymentId));
-      if (!o) return { status: 'order_not_found' };
-      if (o.status !== 'awaiting_payment') return { status: 'already_processed', order: this.getOrder(o.id) };
-      if (Number(paidAmountCents) !== o.total_cents) { this.alert(o.user_id, 'order_amount_mismatch', 'high', `Order ${o.id}`); return { status: 'amount_mismatch', order: this.getOrder(o.id) }; }
-      this.db.prepare("UPDATE orders SET status='paid',paid_at=datetime('now') WHERE id=?").run(o.id);
-      this.ledger(o.user_id, 'order_payment', 'store', -o.total_cents, 'order', o.id, `order-pay:${o.id}`, `Pagamento do pedido #${o.id}`);
-      // Cashback promocional separado (não sacável), com orçamento e teto de lançamento.
-      const pct = this.settingInt('cashback_percent');
-      let cashback = pct > 0 ? Math.floor(o.total_cents * pct / 100) : 0;
-      const cap = this.settingInt('max_credit_entry_cents') || 2500;
-      cashback = Math.min(cashback, cap);
-      const budget = this.settingInt('cashback_budget_cents');
-      const used = this.db.prepare('SELECT COALESCE(SUM(amount_cents),0) s FROM cashback_transactions').get().s;
-      if (cashback > 0 && budget > 0 && used + cashback <= budget) {
-        this.db.prepare('UPDATE orders SET cashback_cents=? WHERE id=?').run(cashback, o.id);
-        this.db.prepare('INSERT INTO cashback_transactions(user_id,order_id,amount_cents) VALUES(?,?,?)').run(o.user_id, o.id, cashback);
-        this.db.prepare('UPDATE wallets SET cashback_cents=cashback_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(cashback, cashback, o.user_id);
-        this.ledger(o.user_id, 'cashback', 'cashback', cashback, 'order', o.id, `cashback:${o.id}`, `Cashback promocional do pedido #${o.id} (não sacável)`);
-      }
-      const digital = this.db.prepare(`SELECT p.digital_content,p.name FROM order_items oi JOIN products p ON p.id=oi.product_id WHERE oi.order_id=? AND p.kind='digital'`).all(o.id);
-      this.notify(o.user_id, 'order_paid', `Pedido #${o.id} pago!${digital.length ? ' Produto digital liberado no bot/painel.' : ' Estamos preparando seu pedido.'}`);
-      return { status: 'paid', order: this.getOrder(o.id), digital };
-    });
-  }
-  setOrderStatus(id, status, trackingCode = null) {
-    const allowed = ['paid','preparing','shipped','completed','cancelled','refunded'];
-    if (!allowed.includes(status)) throw new Error('Status de pedido inválido');
-    return tx(this.db, () => {
-      const o = this.db.prepare('SELECT * FROM orders WHERE id=?').get(id);
-      if (!o) throw new Error('Pedido não encontrado');
-      if (status === 'cancelled' && !['awaiting_payment','paid','preparing'].includes(o.status)) throw new Error('Pedido não pode ser cancelado neste status');
-      if (status === 'cancelled') {
-        for (const i of this.db.prepare('SELECT * FROM order_items WHERE order_id=?').all(id)) {
-          const p = this.db.prepare('SELECT kind FROM products WHERE id=?').get(i.product_id);
-          if (p?.kind === 'physical') this.db.prepare('UPDATE products SET stock=stock+? WHERE id=?').run(i.quantity, i.product_id);
-        }
-      }
-      this.db.prepare('UPDATE orders SET status=?,tracking_code=COALESCE(?,tracking_code) WHERE id=?').run(status, trackingCode, id);
-      this.audit('order.status', 'order', id, status);
-      this.notify(o.user_id, 'order_status', `Pedido #${id}: ${status}${trackingCode ? ` • rastreio ${trackingCode}` : ''}.`);
-      return this.getOrder(id);
-    });
-  }
-
   // ---------- Missões e campanhas ----------
+  // Sem loja/e-commerce: tabelas históricas permanecem no SQLite só para preservar
+  // dados antigos, sem métodos, rotas ou menus de venda.
+  seedDefaultMissions() {
+    const stmt = this.db.prepare(`INSERT OR IGNORE INTO missions
+      (title,description,reward_cents,period,goal_type,goal_target,level,seed_key,active)
+      VALUES(?,?,0,'special',?,?,?,?,1)`);
+    for (const m of DEFAULT_MISSIONS) stmt.run(m.title, m.description, m.goal_type, m.goal_target, m.level, m.seed_key);
+    return this.db.prepare('SELECT COUNT(*) c FROM missions WHERE seed_key IS NOT NULL').get().c;
+  }
   upsertMission(m) {
     if (!m.title) throw new Error('Título da missão obrigatório');
     const reward = Number(m.reward_cents) || 0;
     if (reward > 0) this.assertCreditCap(reward);
-    const vals = [m.title, m.description || null, reward, m.period || 'special', m.goal_type || 'referrals',
+    const level = LEVELS.some(l => l.name === m.level) ? m.level : 'Bronze';
+    const goalTypes = ['referrals','deposit','profile','explore','share_link','active_days','campaign_manual'];
+    const goalType = goalTypes.includes(m.goal_type) ? m.goal_type : 'referrals';
+    const vals = [m.title, m.description || null, reward, m.period || 'special', goalType,
       Math.max(1, Number(m.goal_target) || 1), m.starts_at || null, m.ends_at || null, m.image_url || null,
-      m.active === 0 || m.active === false ? 0 : 1];
+      m.active === 0 || m.active === false ? 0 : 1, level];
     let id = m.id;
-    if (id) this.db.prepare('UPDATE missions SET title=?,description=?,reward_cents=?,period=?,goal_type=?,goal_target=?,starts_at=?,ends_at=?,image_url=?,active=? WHERE id=?').run(...vals, id);
-    else id = Number(this.db.prepare('INSERT INTO missions(title,description,reward_cents,period,goal_type,goal_target,starts_at,ends_at,image_url,active) VALUES(?,?,?,?,?,?,?,?,?,?)').run(...vals).lastInsertRowid);
-    this.audit('mission.upsert', 'mission', id, m.title);
+    if (id) this.db.prepare('UPDATE missions SET title=?,description=?,reward_cents=?,period=?,goal_type=?,goal_target=?,starts_at=?,ends_at=?,image_url=?,active=?,level=? WHERE id=?').run(...vals, id);
+    else id = Number(this.db.prepare('INSERT INTO missions(title,description,reward_cents,period,goal_type,goal_target,starts_at,ends_at,image_url,active,level) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(...vals).lastInsertRowid);
+    this.audit('mission.upsert', 'mission', id, `${level}: ${m.title}`);
     return this.db.prepare('SELECT * FROM missions WHERE id=?').get(id);
   }
   listMissions(userId = null) {
-    const rows = this.db.prepare('SELECT * FROM missions ORDER BY active DESC,id DESC').all();
+    const order = LEVELS.map((l,i)=>`WHEN '${l.name}' THEN ${i}`).join(' ');
+    const rows = this.db.prepare(`SELECT * FROM missions ORDER BY active DESC,CASE level ${order} ELSE 99 END,id`).all();
     if (!userId) return rows;
+    const userLevelIdx = Math.max(0, LEVELS.findIndex(l => l.name === (this.userById(userId)?.level || 'Bronze')));
     return rows.map(m => ({ ...m, progress: this.missionProgress(userId, m),
+      unlocked: LEVELS.findIndex(l => l.name === m.level) <= userLevelIdx,
       completed: Boolean(this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(m.id, userId)) }));
   }
   missionProgress(userId, mission) {
-    if (mission.goal_type === 'orders') return this.db.prepare("SELECT COUNT(*) c FROM orders WHERE user_id=? AND status IN ('paid','preparing','shipped','completed')").get(userId).c;
-    if (mission.goal_type === 'coupons') return this.db.prepare('SELECT COUNT(*) c FROM coupon_redemptions WHERE user_id=?').get(userId).c;
-    return this.validReferralCount(userId);
+    const one = sql => this.db.prepare(sql).get(userId).c;
+    switch (mission.goal_type) {
+      case 'deposit': return one("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='paid'");
+      case 'profile': return this.userById(userId)?.verified_at ? 1 : 0;
+      case 'explore': return one(`SELECT COUNT(DISTINCT type) c FROM user_events WHERE user_id=?
+        AND type IN ('profile','referrals','wallet','level','missions','ranking','history','group')`);
+      case 'share_link': return one("SELECT COUNT(*) c FROM user_events WHERE user_id=? AND type IN ('share_link','referrals')");
+      case 'active_days': return one('SELECT COUNT(*) c FROM user_activity_days WHERE user_id=?');
+      case 'campaign_manual': return this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(mission.id, userId) ? mission.goal_target : 0;
+      case 'referrals': default: return this.validReferralCount(userId);
+    }
   }
   claimMission(userId, missionId) {
     return tx(this.db, () => {
       const m = this.db.prepare('SELECT * FROM missions WHERE id=? AND active=1').get(missionId);
       if (!m) throw new Error('Missão não encontrada ou inativa');
+      const userIdx = Math.max(0, LEVELS.findIndex(l => l.name === (this.userById(userId)?.level || 'Bronze')));
+      if (LEVELS.findIndex(l => l.name === m.level) > userIdx) throw new Error(`Missão do nível ${m.level}; seu nível atual ainda não a libera`);
       const now = new Date().toISOString();
       if (m.starts_at && now < m.starts_at) throw new Error('Missão ainda não começou');
       if (m.ends_at && now > m.ends_at) throw new Error('Missão encerrada');
+      if (m.goal_type === 'campaign_manual' &&
+          !this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(missionId, userId))
+        throw new Error('Missão de campanha aguardando validação do administrador');
       if (this.missionProgress(userId, m) < m.goal_target) throw new Error('Meta da missão ainda não atingida');
       const info = this.db.prepare('INSERT OR IGNORE INTO mission_completions(mission_id,user_id,reward_cents) VALUES(?,?,?)').run(missionId, userId, m.reward_cents);
       if (!info.changes) return { status: 'already_completed' };
@@ -669,6 +611,22 @@ class Domain {
       }
       this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}${m.reward_cents ? ` • ${brl(m.reward_cents)} promocional` : ''}.`);
       return { status: 'completed', mission: m };
+    });
+  }
+  completeMissionManually(userId, missionId, note = '') {
+    return tx(this.db, () => {
+      const m = this.db.prepare('SELECT * FROM missions WHERE id=?').get(missionId);
+      if (!m) throw new Error('Missão não encontrada');
+      if (!this.userById(userId)) throw new Error('Usuário não encontrado');
+      const info = this.db.prepare('INSERT OR IGNORE INTO mission_completions(mission_id,user_id,reward_cents) VALUES(?,?,?)').run(missionId, userId, m.reward_cents);
+      if (info.changes && m.reward_cents > 0) {
+        this.assertCreditCap(m.reward_cents);
+        this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId);
+        this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão validada pelo administrador: ${m.title}`);
+      }
+      this.audit('mission.manual_complete', 'mission', missionId, `user=${userId} ${note}`);
+      if (info.changes) this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}.`);
+      return { status: info.changes ? 'completed' : 'already_completed', mission: m };
     });
   }
   upsertCampaign(c) {
@@ -684,4 +642,4 @@ class Domain {
   listCampaigns() { return this.db.prepare('SELECT * FROM campaigns ORDER BY active DESC,id DESC').all(); }
 
 }
-module.exports = { Domain, validateCpf, detectPixKey, brl, LEVELS };
+module.exports = { Domain, validateCpf, detectPixKey, brl, LEVELS, DEFAULT_MISSIONS, WITHDRAW_BAND_CENTS };

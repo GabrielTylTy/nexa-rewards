@@ -30,11 +30,11 @@ class MercadoPagoService {
     if (!res.ok) throw Object.assign(new Error(data.message || `Mercado Pago HTTP ${res.status}`), { status: res.status, data });
     return data;
   }
-  async createPixPayment({ depositId = null, orderId = null, amountCents, payerEmail, description, externalReference = null, idempotencyKey = null }) {
-    const ref = externalReference || (orderId ? `order:${orderId}` : `deposit:${depositId}`);
+  async createPixPayment({ depositId = null, amountCents, payerEmail, description, externalReference = null, idempotencyKey = null }) {
+    const ref = externalReference || `deposit:${depositId}`;
     const body = {
       transaction_amount: amountCents / 100,
-      description: description || (orderId ? `Pedido NEXA Rewards #${orderId}` : `Depósito NEXA Rewards #${depositId}`),
+      description: description || `Depósito NEXA Rewards #${depositId}`,
       payment_method_id: 'pix',
       external_reference: ref,
       payer: { email: payerEmail || 'comprador@example.com' }
@@ -90,11 +90,7 @@ async function processMercadoPagoWebhook({ domain, mp, headers, body, query = {}
   let result = { status: payment.status };
   if (payment.status === 'approved') {
     const amount = Math.round(Number(payment.transaction_amount) * 100);
-    const ref = String(payment.external_reference || '');
-    result = ref.startsWith('order:')
-      ? domain.confirmOrderByProviderPayment(dataId, amount)
-      : domain.confirmDepositByProviderPayment(dataId, amount);
-    if (result.status === 'order_not_found') result = domain.confirmDepositByProviderPayment(dataId, amount);
+    result = domain.confirmDepositByProviderPayment(dataId, amount);
   }
   domain.db.prepare("UPDATE payment_events SET processed_at=datetime('now') WHERE event_key=?").run(eventKey);
   return { ...result, duplicate_event: inserted.changes === 0, payment_status: payment.status };

@@ -2,7 +2,7 @@
 const { brl } = require('./domain');
 const { execFile } = require('node:child_process');
 
-const TERMS = `Regras claras: a recompensa por indicação válida depende de orçamento de campanha reservado e das validações antifraude. Não há ganho garantido. Depósito fica em saldo separado e não financia recompensas. Todo saque passa por aprovação manual do administrador, sem taxa para liberar saque. Qualquer informação ou dúvida, só falar com o suporte.`;
+const TERMS = `Regras claras: a recompensa por indicação válida depende de orçamento de campanha reservado e das validações antifraude. Não há ganho garantido. Depósito fica em saldo separado e não financia recompensas. Todo saque exige grupo oficial, passa por aprovação manual, tem taxa de 25% informada antes da solicitação e respeita as faixas por nível aprovado (R$ 2,50 por nível, bruto pago+pendente). Saldo não é apagado por limite ou saída do grupo. Qualquer informação ou dúvida, só falar com o suporte.`;
 
 class TelegramBot {
   constructor({ domain, mp, env = process.env, fetchFn = globalThis.fetch }) {
@@ -32,16 +32,18 @@ class TelegramBot {
   }
   menu() {
     return { inline_keyboard: [
-      [{ text: '💼 Minha carteira', callback_data: 'wallet' }, { text: '🎁 Indique e ganhe', callback_data: 'invite' }],
-      [{ text: '🔗 Meu link', callback_data: 'link' }, { text: '💰 Meus ganhos', callback_data: 'earnings' }],
-      [{ text: '🏦 Solicitar saque', callback_data: 'withdraw' }, { text: '🧾 Histórico', callback_data: 'history' }],
-      [{ text: '🏆 Ranking', callback_data: 'ranking' }, { text: '🎯 Missões', callback_data: 'missions' }],
-      [{ text: '⭐ Meu nível', callback_data: 'level' }, { text: '✅ Verificar conta', callback_data: 'verify' }],
-      [{ text: '👥 Entrar no grupo', url: this.groupLink() }, { text: '✅ Confirmar grupo', callback_data: 'check_group' }],
-      [{ text: '💳 Depósito', callback_data: 'deposit' }],
-      [{ text: '🆘 Suporte', callback_data: 'support' }]
+      [{ text: '👤 Meu perfil', callback_data: 'profile' }, { text: '🎁 Minhas indicações', callback_data: 'referrals' }],
+      [{ text: '💼 Minha carteira', callback_data: 'wallet' }, { text: '🏦 Sacar dinheiro', callback_data: 'withdraw' }],
+      [{ text: '⭐ Meu nível', callback_data: 'level' }, { text: '🎯 Missões', callback_data: 'missions' }],
+      [{ text: '🏆 Ranking', callback_data: 'ranking' }, { text: '🧾 Histórico financeiro', callback_data: 'history' }],
+      [{ text: '👥 Grupo oficial', callback_data: 'group' }, { text: '🆘 Suporte', callback_data: 'support' }]
     ]};
   }
+  backKeyboard(extraRows = []) { return { inline_keyboard: [...extraRows, [{ text: '⬅️ Menu principal', callback_data: 'menu' }]] }; }
+  groupKeyboard() { return this.backKeyboard([
+    [{ text: '👥 ENTRAR NO GRUPO', url: this.groupLink() }],
+    [{ text: '✅ VERIFICAR PARTICIPAÇÃO', callback_data: 'check_group' }]
+  ]); }
   async send(chatId, text, extra = {}) {
     return this.api('sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra });
   }
@@ -50,30 +52,104 @@ class TelegramBot {
     return `🆘 <b>Suporte</b>\nQualquer informação ou dúvida, só falar com o suporte: ${support}\n\n${TERMS}`;
   }
   profileText(userId) {
-    const p = this.domain.profile(userId), w = p.wallet;
-    return `💼 <b>Minha carteira</b>\nNível: <b>${p.level.current}</b> (${brl(p.level.reward_cents)}/indicação válida)\nDisponível p/ saque: <b>${brl(w.available_cents)}</b>\nPendente: ${brl(w.pending_cents)}\nEm análise/bloqueado: ${brl(w.blocked_cents)}\nPromocional (não sacável): ${brl(w.promo_cents || 0)}\nCashback (não sacável): ${brl(w.cashback_cents || 0)}\nCrédito loja: ${brl(w.store_credit_cents || 0)}\nDepósitos (saldo separado): ${brl(w.deposit_cents)}\n\nIndicações: ${p.referrals.total || 0} (${p.referrals.valid || 0} válidas)\nTotal em recompensas: ${brl(w.total_rewards_cents)}\nTotal sacado: ${brl(w.total_withdrawn_cents)}`;
+    const p = this.domain.profile(userId), u = p.user, a = p.withdrawal_allowance;
+    return `👤 <b>Meu perfil</b>
+Nome: ${u.first_name || '-'} ${u.last_name || ''}
+Usuário: ${u.username ? '@' + u.username : '-'}
+ID Telegram: ${u.telegram_id}
+Nível: <b>${p.level.current}</b> (${brl(p.level.reward_cents)}/indicação válida)
+Indicações: ${p.referrals.total || 0} (${p.referrals.valid || 0} válidas, ${p.referrals.pending || 0} pendentes)
+Saldo disponível: <b>${brl(p.wallet.available_cents)}</b>
+Limite de saque liberado: ${brl(a.limit_cents)} (${a.bands} faixa(s)) • restante ${brl(a.remaining_cents)}
+Conta verificada: ${u.verified_at ? 'sim' : 'não'}
+Grupo oficial: ${u.group_member_status || 'ainda não verificado'}
+Cadastro: ${u.created_at}`;
+  }
+  walletText(userId) {
+    const p = this.domain.profile(userId), w = p.wallet, a = p.withdrawal_allowance;
+    return `💼 <b>Minha carteira</b>
+Disponível p/ saque: <b>${brl(w.available_cents)}</b>
+Pendente/retenção: ${brl(w.pending_cents)}
+Reservado em saque: ${brl(w.blocked_cents)}
+Promocional (não sacável): ${brl(w.promo_cents || 0)}
+Depósitos (saldo separado): ${brl(w.deposit_cents)}
+Total em recompensas: ${brl(w.total_rewards_cents)}
+Total sacado (bruto): ${brl(w.total_withdrawn_cents)}
+
+Faixas de saque: ${a.bands} × ${brl(a.band_cents)} = ${brl(a.limit_cents)}
+Usado pago+pendente: ${brl(a.used_cents)} • Restante: <b>${brl(a.remaining_cents)}</b>
+Taxa de saque: 25% (ex.: R$ 2,50 → taxa R$ 0,63, líquido R$ 1,87).`;
+  }
+  referralsText(user) {
+    const p = this.domain.profile(user.id), rows = this.domain.referralHistory(user.id, 10);
+    const list = rows.length ? rows.map(r => `• ${r.referred_username ? '@' + r.referred_username : r.referred_first_name || 'Usuário'} — ${r.status} — ${brl(r.reward_cents)}`).join('\n') : 'Nenhuma indicação ainda.';
+    return `🎁 <b>Minhas indicações</b>
+Total: ${p.referrals.total || 0} • Válidas: ${p.referrals.valid || 0} • Pendentes: ${p.referrals.pending || 0}
+Recompensa atual: <b>${brl(p.level.reward_cents)}</b> por indicação válida, somente com orçamento reservado e validação antifraude. Sem ganho garantido.
+
+Seu link exclusivo:
+${this.inviteLink(user)}
+
+Últimas indicações:
+${list}`;
+  }
+  levelText(userId) {
+    const info = this.domain.levelInfo(userId), a = info.withdrawal_allowance;
+    return `⭐ <b>Meu nível: ${info.current}</b>
+Recompensa: ${brl(info.reward_cents)} por indicação válida
+Indicações válidas: ${info.valid_referrals}
+${info.next ? `Próximo nível: ${info.next.name} (${brl(info.next.reward_cents)}) — faltam ${info.next.remaining} indicações válidas.` : 'Você está no nível máximo.'}
+Faixas de saque liberadas: ${a.bands} × ${brl(a.band_cents)} = ${brl(a.limit_cents)} (restante ${brl(a.remaining_cents)})
+${info.pending_request ? `⏳ Evolução para ${info.pending_request.to_level} aguardando aprovação manual.` : 'A evolução nunca é automática: ao cumprir a meta, solicite e aguarde aprovação manual.'}`;
+  }
+  groupText(user) {
+    const g = this.domain.groupStatus();
+    return `👥 <b>Grupo oficial</b>
+${g.group_name}
+Participar do grupo é obrigatório para solicitar saque. Sair do grupo não apaga saldo nem recompensas; só bloqueia novos pedidos até voltar.
+Seu status: ${user.group_member_status || 'ainda não verificado'}${user.group_last_checked_at ? ` (última verificação: ${user.group_last_checked_at})` : ''}
+Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID numérico ainda pendente de configuração pelo administrador'}.`;
   }
   groupLink() { return this.domain.setting('group_link') || this.env.TELEGRAM_GROUP_LINK || 'https://t.me/+d72JYSgXOWpiNGZh'; }
   async isGroupMember(user) {
     const group = this.domain.setting('group_id') || this.env.TELEGRAM_GROUP_ID;
-    if (!group) return false;
-    const member = await this.api('getChatMember', { chat_id: group, user_id: Number(user.telegram_id) });
-    return ['creator','administrator','member','restricted'].includes(member.status);
+    if (!group) {
+      this.domain.recordGroupCheck(user.id, { error: 'group_id_not_configured' });
+      return false;
+    }
+    try {
+      const member = await this.api('getChatMember', { chat_id: group, user_id: Number(user.telegram_id) });
+      const ok = ['creator','administrator','member'].includes(member.status) ||
+        (member.status === 'restricted' && member.is_member === true);
+      this.domain.recordGroupCheck(user.id, { groupId: group, status: member.status, isMember: ok });
+      return ok;
+    } catch (e) {
+      this.domain.recordGroupCheck(user.id, { groupId: group, error: e.message });
+      throw e;
+    }
+  }
+  captureGroup(chat) {
+    if (!chat?.id) return;
+    const patch = { group_id: String(chat.id), group_link: this.groupLink() };
+    if (chat.title) patch.group_name = chat.title;
+    this.domain.updateSettings(patch);
   }
   inviteLink(user) { return `https://t.me/${this.username}?start=${user.referral_code}`; }
 
   async handleUpdate(update) {
     if (update.my_chat_member?.chat && ['group','supergroup'].includes(update.my_chat_member.chat.type)) {
-      this.domain.updateSettings({ group_id: String(update.my_chat_member.chat.id), group_link: this.groupLink() });
+      this.captureGroup(update.my_chat_member.chat);
       return;
     }
     if (update.callback_query) return this.handleCallback(update.callback_query);
     const msg = update.message;
     if (!msg?.from || !msg.chat) return;
     if (['group','supergroup'].includes(msg.chat.type)) {
-      this.domain.updateSettings({ group_id: String(msg.chat.id), group_link: this.groupLink() });
+      this.captureGroup(msg.chat);
       if (!String(msg.text || '').startsWith('/start')) return;
     }
+    const forwardedChat = msg.forward_origin?.chat || msg.forward_from_chat;
+    if (forwardedChat?.id) this.captureGroup(forwardedChat);
     const text = String(msg.text || '').trim();
     const startCode = text.startsWith('/start') ? text.split(/\s+/)[1] : null;
     const { user, created } = this.domain.registerUser({
@@ -87,7 +163,7 @@ class TelegramBot {
       return;
     }
     if (text === '/suporte') return this.send(msg.chat.id, this.supportText(), { reply_markup: this.menu() });
-    if (text === '/carteira') return this.send(msg.chat.id, this.profileText(user.id), { reply_markup: this.menu() });
+    if (text === '/carteira') return this.send(msg.chat.id, this.walletText(user.id), { reply_markup: this.backKeyboard([[{ text: '💳 Depósito', callback_data: 'deposit' }]]) });
     return this.send(msg.chat.id, 'Escolha uma opção no menu. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
   }
   async handleState(msg, user, state, text) {
@@ -107,11 +183,7 @@ class TelegramBot {
         const amount = Math.round(Number(text.replace(/\./g, '').replace(',', '.')) * 100);
         const w = this.domain.requestWithdrawal(user.id, amount);
         this.states.delete(key);
-        return this.send(msg.chat.id, `🏦 Saque #${w.id} de ${brl(w.amount_cents)} solicitado.\nEle será analisado e aprovado manualmente pelo administrador, sem taxa para liberar. Qualquer informação ou dúvida, só falar com o suporte.`, { reply_markup: this.menu() });
-      }
-      if (state.step === 'coupon_code') {
-        this.states.delete(key);
-        return this.checkout(chatId => this.send(msg.chat.id, chatId.text, chatId.extra), user, text.trim() === '-' ? null : text.trim());
+        return this.send(msg.chat.id, `🏦 Saque #${w.id} solicitado.\nValor: ${brl(w.amount_cents)}\nTaxa (25%): ${brl(w.fee_cents || 0)}\nVocê recebe: <b>${brl(w.net_amount_cents ?? w.amount_cents)}</b>\nEle será analisado e aprovado manualmente pelo administrador. Qualquer informação ou dúvida, só falar com o suporte.`, { reply_markup: this.menu() });
       }
       if (state.step === 'deposit_amount') {
         const amount = Math.round(Number(text.replace(/\./g, '').replace(',', '.')) * 100);
@@ -150,122 +222,101 @@ class TelegramBot {
     }
   }
 
-  async checkout(sendFn, user, couponCode = null) {
-    const order = this.domain.checkout(user.id, { couponCode });
-    if (!this.mp.configured) {
-      return sendFn({ text: `📦 Pedido #${order.id} criado: <b>${brl(order.total_cents)}</b> aguardando pagamento.\nMercado Pago ainda não configurado — nenhuma cobrança foi gerada nem simulada. Qualquer informação ou dúvida, só falar com o suporte.`, extra: { reply_markup: this.menu() } });
-    }
-    const payment = await this.mp.createPixPayment({ orderId: order.id, amountCents: order.total_cents });
-    this.domain.attachOrderProvider(order.id, payment.id, payment.qr_code, payment.qr_code_base64, payment.ticket_url);
-    return sendFn({ text: `📦 Pedido #${order.id}: <b>${brl(order.total_cents)}</b>\n\n<b>Pix copia e cola:</b>\n<code>${payment.qr_code || ''}</code>\n\nConfirmação automática pelo Mercado Pago.`, extra: { reply_markup: this.menu() } });
-  }
-  storeKeyboard(products) {
-    const rows = products.slice(0, 20).map(p => [{ text: `${p.featured ? '⭐ ' : ''}${p.name} — ${brl(p.price_cents)}${p.kind === 'physical' ? ` (estoque ${p.stock})` : ' (digital)'}`, callback_data: `addcart:${p.id}` }]);
-    rows.push([{ text: '🛒 Ver carrinho / finalizar', callback_data: 'cart' }]);
-    rows.push([{ text: '⬅️ Menu', callback_data: 'menu' }]);
-    return { inline_keyboard: rows };
-  }
   async handleCallback(cb) {
     const from = cb.from, chatId = cb.message.chat.id;
     const { user } = this.domain.registerUser({ telegramId: from.id, username: from.username, firstName: from.first_name, lastName: from.last_name, languageCode: from.language_code });
     await this.api('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
-    const action = cb.data;
-    if (action === 'wallet' || action === 'earnings') return this.send(chatId, this.profileText(user.id), { reply_markup: this.menu() });
-    if (action === 'invite' || action === 'link') {
-      const reward = brl(this.domain.levelRewardCents(user.id));
-      return this.send(chatId, `🎁 <b>Indique e ganhe</b>\nRecompensa atual por indicação válida: <b>${reward}</b>, somente com orçamento de campanha reservado e após validação no canal/antifraude. Sem ganho garantido.\n\nSeu link:\n${this.inviteLink(user)}`, { reply_markup: this.menu() });
-    }
+    const action = String(cb.data || '');
+    const eventFor = { profile:'profile', referrals:'referrals', invite:'referrals', link:'share_link', wallet:'wallet', level:'level', missions:'missions', ranking:'ranking', history:'history', group:'group', check_group:'group' };
+    if (eventFor[action]) this.domain.recordEvent(user.id, eventFor[action]);
+
+    if (action === 'menu') return this.send(chatId, 'Menu principal. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
+    if (action === 'profile') return this.send(chatId, this.profileText(user.id), { reply_markup: this.backKeyboard([
+      [{ text: user.verified_at ? '✅ Conta verificada' : '✅ Verificar conta (CPF/Pix)', callback_data: 'verify' }],
+      [{ text: '💼 Minha carteira', callback_data: 'wallet' }, { text: '⭐ Meu nível', callback_data: 'level' }]
+    ]) });
+    if (action === 'referrals' || action === 'invite' || action === 'link')
+      return this.send(chatId, this.referralsText(user), { reply_markup: this.backKeyboard() });
+    if (action === 'wallet' || action === 'earnings') return this.send(chatId, this.walletText(user.id), { reply_markup: this.backKeyboard([
+      [{ text: '💳 Depósito', callback_data: 'deposit' }, { text: '🏦 Sacar dinheiro', callback_data: 'withdraw' }],
+      [{ text: '🧾 Histórico financeiro', callback_data: 'history' }]
+    ]) });
     if (action === 'history') {
       const rows = this.domain.history(user.id, 15);
       const text = rows.length ? rows.map(t => `${t.created_at} • ${t.description || t.type}: ${brl(t.amount_cents)}`).join('\n') : 'Nenhuma movimentação ainda.';
-      return this.send(chatId, `🧾 <b>Histórico financeiro</b>\n${text}`, { reply_markup: this.menu() });
+      return this.send(chatId, `🧾 <b>Histórico financeiro</b>\n${text}`, { reply_markup: this.backKeyboard() });
     }
     if (action === 'ranking') {
-      return this.send(chatId, '🏆 <b>Ranking</b> — escolha o período:', { reply_markup: { inline_keyboard: [
+      return this.send(chatId, '🏆 <b>Ranking</b> — escolha o período:', { reply_markup: this.backKeyboard([
         [{ text: 'Diário', callback_data: 'ranking:day' }, { text: 'Semanal', callback_data: 'ranking:week' }],
-        [{ text: 'Mensal', callback_data: 'ranking:month' }, { text: 'Geral', callback_data: 'ranking:all' }]] } });
-    }
-    if (action === 'verify') {
-      this.states.set(String(from.id), { step: 'verify_cpf' });
-      return this.send(chatId, 'Envie seu CPF (somente para verificação antifraude e saque).');
-    }
-    if (action === 'check_group') {
-      const ok = await this.isGroupMember(user).catch(() => false);
-      return this.send(chatId, ok ? '✅ Grupo confirmado. Você já pode solicitar saque quando tiver saldo.' : 'Você ainda não está no grupo oficial ou o bot ainda não foi adicionado como administrador. Entre pelo botão Entrar no grupo e confirme de novo.', { reply_markup: this.menu() });
-    }
-    if (action === 'withdraw') {
-      const ok = await this.isGroupMember(user).catch(() => false);
-      if (!ok) return this.send(chatId, 'Para sacar, é obrigatório estar no grupo oficial. Toque em Entrar no grupo, entre e depois em Confirmar grupo.', { reply_markup: this.menu() });
-      this.states.set(String(from.id), { step: 'withdraw_amount' });
-      return this.send(chatId, 'Digite o valor do saque em reais. Limite: R$ 2,50 por saque, com liberação manual do administrador.');
-    }
-    if (action === 'deposit') {
-      this.states.set(String(from.id), { step: 'deposit_amount' });
-      return this.send(chatId, '💳 <b>Depósito</b>\nDigite o valor em reais para gerar o QR Code Pix.');
-    }
-    if (action === 'check_channel') return this.checkChannel(chatId, user);
-
-    if (action === 'menu') return this.send(chatId, 'Menu principal. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
-    if (action === 'level') {
-      const info = this.domain.levelInfo(user.id);
-      this.domain.checkLevelEligibility(user.id);
-      const fresh = this.domain.levelInfo(user.id);
-      return this.send(chatId, `⭐ <b>Meu nível: ${fresh.current}</b>\nRecompensa: ${brl(fresh.reward_cents)} por indicação válida\nIndicações válidas: ${fresh.valid_referrals}\n${fresh.next ? `Próximo nível: ${fresh.next.name} (${brl(fresh.next.reward_cents)}) — faltam ${fresh.next.remaining} indicações válidas.` : 'Você está no nível máximo.'}\n${fresh.pending_request ? `\n⏳ Evolução para ${fresh.pending_request.to_level} aguardando aprovação manual do administrador.` : '\nA evolução de nível nunca é automática: exige aprovação manual.'}`, { reply_markup: this.menu() });
-    }
-    if (action === 'missions') {
-      const rows = this.domain.listMissions(user.id).filter(m => m.active);
-      if (!rows.length) return this.send(chatId, '🎯 Nenhuma missão ativa no momento.', { reply_markup: this.menu() });
-      const kb = rows.slice(0, 20).map(m => [{ text: `${m.completed ? '✅' : '🎯'} ${m.title} (${m.progress}/${m.goal_target})${m.reward_cents ? ' • ' + brl(m.reward_cents) + ' promo' : ''}`, callback_data: `claim:${m.id}` }]);
-      kb.push([{ text: '⬅️ Menu', callback_data: 'menu' }]);
-      return this.send(chatId, '🎯 <b>Central de missões</b>\nToque numa missão concluída para resgatar o crédito promocional (não sacável).', { reply_markup: { inline_keyboard: kb } });
-    }
-    if (action.startsWith('claim:')) {
-      try { const r = this.domain.claimMission(user.id, Number(action.split(':')[1]));
-        return this.send(chatId, r.status === 'completed' ? '✅ Missão resgatada!' : 'Essa missão já foi resgatada.', { reply_markup: this.menu() });
-      } catch (e) { return this.send(chatId, `⚠️ ${e.message}`, { reply_markup: this.menu() }); }
-    }
-    if (['store','orders','cart','checkout'].includes(action) || action.startsWith('add:')) return this.send(chatId, 'Opção indisponível.', { reply_markup: this.menu() });
-    if (false && action === 'store') {
-      const products = this.domain.listProducts();
-      if (!products.length) return this.send(chatId, '🛍️ A loja ainda não tem produtos ativos.', { reply_markup: this.menu() });
-      const text = products.slice(0, 20).map(p => `• <b>${p.name}</b>${p.category_name ? ` (${p.category_name})` : ''} — ${brl(p.price_cents)}${p.description ? `\n  ${p.description}` : ''}`).join('\n');
-      return this.send(chatId, `🛍️ <b>Loja virtual</b>\n${text}\n\nToque num produto para adicionar ao carrinho.`, { reply_markup: this.storeKeyboard(products) });
-    }
-    if (action.startsWith('addcart:')) {
-      try { const cart = this.domain.addToCart(user.id, Number(action.split(':')[1]), 1);
-        return this.send(chatId, `🛒 Adicionado! Carrinho: ${cart.items.length} item(ns), subtotal ${brl(cart.subtotal_cents)}.`, { reply_markup: { inline_keyboard: [[{ text: '🛒 Ver carrinho / finalizar', callback_data: 'cart' }], [{ text: '🛍️ Continuar comprando', callback_data: 'store' }]] } });
-      } catch (e) { return this.send(chatId, `⚠️ ${e.message}`, { reply_markup: this.menu() }); }
-    }
-    if (action === 'cart') {
-      const cart = this.domain.cart(user.id);
-      if (!cart.items.length) return this.send(chatId, '🛒 Carrinho vazio.', { reply_markup: this.menu() });
-      const text = cart.items.map(i => `• ${i.name} x${i.quantity} — ${brl(i.price_cents * i.quantity)}`).join('\n');
-      return this.send(chatId, `🛒 <b>Carrinho</b>\n${text}\nSubtotal: <b>${brl(cart.subtotal_cents)}</b>`, { reply_markup: { inline_keyboard: [
-        [{ text: '✅ Finalizar com Pix', callback_data: 'checkout' }],
-        [{ text: '🎟️ Usar cupom', callback_data: 'coupon' }],
-        [{ text: '🛍️ Continuar comprando', callback_data: 'store' }]] } });
-    }
-    if (action === 'coupon') {
-      this.states.set(String(from.id), { step: 'coupon_code' });
-      return this.send(chatId, 'Digite o código do cupom (ou - para finalizar sem cupom).');
-    }
-    if (action === 'checkout') {
-      try { return await this.checkout(({ text, extra }) => this.send(chatId, text, extra), user, null); }
-      catch (e) { return this.send(chatId, `⚠️ ${e.message}`, { reply_markup: this.menu() }); }
-    }
-    if (action === 'orders') {
-      const rows = this.domain.userOrders(user.id);
-      const text = rows.length ? rows.map(o => `#${o.id} • ${o.status} • ${brl(o.total_cents)} • ${o.created_at}${o.tracking_code ? ` • rastreio ${o.tracking_code}` : ''}`).join('\n') : 'Nenhum pedido ainda.';
-      return this.send(chatId, `📦 <b>Meus pedidos</b>\n${text}`, { reply_markup: this.menu() });
+        [{ text: 'Mensal', callback_data: 'ranking:month' }, { text: 'Geral', callback_data: 'ranking:all' }]
+      ]) });
     }
     if (action.startsWith('ranking:')) {
       const period = action.split(':')[1];
       const rows = this.domain.ranking(period, 10);
       const labels = { day: 'diário', week: 'semanal', month: 'mensal', all: 'geral' };
-      const text = rows.map((r, i) => `${i + 1}. ${r.username ? '@' + r.username : r.first_name || 'Usuário'} (${r.level || 'Bronze'}) — ${r.valid_referrals} válidas`).join('\n');
-      return this.send(chatId, `🏆 <b>Ranking ${labels[period] || period}</b>\n${text || 'Ainda sem indicações válidas.'}`, { reply_markup: this.menu() });
+      const text = rows.filter(r => r.valid_referrals > 0).map((r, i) => `${i + 1}. ${r.username ? '@' + r.username : r.first_name || 'Usuário'} (${r.level || 'Bronze'}) — ${r.valid_referrals} válidas`).join('\n');
+      return this.send(chatId, `🏆 <b>Ranking ${labels[period] || period}</b>\n${text || 'Ainda sem indicações válidas.'}`, { reply_markup: this.backKeyboard() });
     }
-    if (action === 'support') return this.send(chatId, this.supportText(), { reply_markup: this.menu() });
+    if (action === 'verify') {
+      this.states.set(String(from.id), { step: 'verify_cpf' });
+      return this.send(chatId, 'Envie seu CPF (somente para verificação antifraude e saque).');
+    }
+    if (action === 'group') return this.send(chatId, this.groupText(this.domain.userById(user.id)), { reply_markup: this.groupKeyboard() });
+    if (action === 'check_group') {
+      try {
+        const ok = await this.isGroupMember(user);
+        return this.send(chatId, ok
+          ? '✅ Participação confirmada no grupo oficial. Você já pode solicitar saque quando tiver saldo e limite liberado.'
+          : '⚠️ Participação ainda não identificada. Entre no grupo oficial e toque em VERIFICAR PARTICIPAÇÃO novamente. Seu saldo continua registrado.',
+          { reply_markup: this.groupKeyboard() });
+      } catch (e) {
+        return this.send(chatId, `⚠️ Não consegui verificar o grupo agora (${e.message}). Tente novamente em instantes; a participação não foi confirmada.`, { reply_markup: this.groupKeyboard() });
+      }
+    }
+    if (action === 'withdraw') {
+      let ok = false;
+      try { ok = await this.isGroupMember(user); } catch (e) {
+        return this.send(chatId, `⚠️ Não consegui verificar o grupo agora (${e.message}). O saque não foi liberado nesta tentativa.`, { reply_markup: this.groupKeyboard() });
+      }
+      if (!ok) return this.send(chatId, '🏦 <b>Sacar dinheiro</b>\nPara sacar, é obrigatório participar do grupo oficial. Entre no grupo e toque em VERIFICAR PARTICIPAÇÃO. Seu saldo não é apagado.', { reply_markup: this.groupKeyboard() });
+      const a = this.domain.withdrawalAllowance(user.id);
+      if (a.remaining_cents < 250) return this.send(chatId, `🏦 <b>Sacar dinheiro</b>\nLimite do nível ${a.level}: ${brl(a.limit_cents)} (${a.bands} faixa(s)); usado pago+pendente ${brl(a.used_cents)}; restante ${brl(a.remaining_cents)}.${a.next_level ? ` Nova faixa de R$ 2,50 só após aprovação manual para ${a.next_level}.` : ''}\nSeu saldo continua registrado.`, { reply_markup: this.backKeyboard([[{ text: '⭐ Meu nível', callback_data: 'level' }]]) });
+      this.states.set(String(from.id), { step: 'withdraw_amount' });
+      return this.send(chatId, `🏦 <b>Sacar dinheiro</b>\nDigite o valor em reais.\nLimite por solicitação: R$ 2,50 • Restante nas suas faixas: ${brl(a.remaining_cents)}\nTaxa: 25% • Exemplo: R$ 2,50 → taxa R$ 0,63, você recebe R$ 1,87.\nPrimeiro saque após 5 indicações válidas. Aprovação sempre manual.`);
+    }
+    if (action === 'deposit') {
+      this.states.set(String(from.id), { step: 'deposit_amount' });
+      return this.send(chatId, '💳 <b>Depósito</b>\nDigite o valor em reais para gerar o QR Code Pix. Depósito é opcional, fica em saldo separado e não é requisito para sacar ou evoluir.');
+    }
+    if (action === 'check_channel') return this.checkChannel(chatId, user);
+    if (action === 'level' || action === 'request_level') {
+      if (action === 'request_level') this.domain.checkLevelEligibility(user.id);
+      const info = this.domain.levelInfo(user.id);
+      const rows = [];
+      if (info.next && info.valid_referrals >= info.next.min && !info.pending_request)
+        rows.push([{ text: '⬆️ Solicitar evolução', callback_data: 'request_level' }]);
+      return this.send(chatId, this.levelText(user.id), { reply_markup: this.backKeyboard(rows) });
+    }
+    if (action === 'missions') {
+      const rows = this.domain.listMissions(user.id).filter(m => m.active);
+      if (!rows.length) return this.send(chatId, '🎯 Nenhuma missão ativa no momento.', { reply_markup: this.backKeyboard() });
+      const levels = [...new Set(rows.map(m => m.level))];
+      const text = levels.map(level => `<b>${level}</b>\n` + rows.filter(m => m.level === level)
+        .map(m => `${m.completed ? '✅' : m.unlocked ? '🎯' : '🔒'} ${m.title} (${Math.min(m.progress, m.goal_target)}/${m.goal_target})${m.goal_type === 'campaign_manual' && !m.completed ? ' • validação admin' : ''}${m.reward_cents ? ' • ' + brl(m.reward_cents) + ' promo' : ''}`)
+        .join('\n')).join('\n\n');
+      const kb = rows.filter(m => m.unlocked && !m.completed).slice(0, 20)
+        .map(m => [{ text: `Resgatar: ${m.title}`.slice(0, 60), callback_data: `claim:${m.id}` }]);
+      return this.send(chatId, `🎯 <b>Missões por nível</b>\nDepósito é opcional e nunca libera saque/evolução. Missões de campanha dependem de validação do administrador.\n\n${text}`, { reply_markup: this.backKeyboard(kb) });
+    }
+    if (action.startsWith('claim:')) {
+      try {
+        const r = this.domain.claimMission(user.id, Number(action.split(':')[1]));
+        return this.send(chatId, r.status === 'completed' ? '✅ Missão concluída!' : 'Essa missão já foi concluída.', { reply_markup: this.backKeyboard([[{ text: '🎯 Missões', callback_data: 'missions' }]]) });
+      } catch (e) { return this.send(chatId, `⚠️ ${e.message}`, { reply_markup: this.backKeyboard([[{ text: '🎯 Missões', callback_data: 'missions' }]]) }); }
+    }
+    if (action === 'support') return this.send(chatId, this.supportText(), { reply_markup: this.backKeyboard() });
     return this.send(chatId, 'Opção não reconhecida. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
   }
   async notify(telegramId, text) { if (this.configured) return this.send(telegramId, text); }

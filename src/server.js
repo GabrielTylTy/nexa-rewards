@@ -90,17 +90,19 @@ function createApp(env = process.env) {
         if (req.method === 'POST' && m) { const { decision, note } = await readBody(req); return json(res, 200, domain.decideLevelRequest(Number(m[1]), decision, note || '')); }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/profile$/);
         if (req.method === 'GET' && m) { const prof = domain.adminUserProfile(Number(m[1])); return prof ? json(res, 200, prof) : json(res, 404, { error: 'Usuário não encontrado' }); }
-        if (req.method === 'GET' && url.pathname === '/api/admin/categories') return json(res, 200, domain.listCategories());
-        if (req.method === 'POST' && url.pathname === '/api/admin/categories') return json(res, 200, domain.upsertCategory(await readBody(req)));
-        if (req.method === 'GET' && url.pathname === '/api/admin/products') return json(res, 200, domain.listProducts({ activeOnly: false }));
-        if (req.method === 'POST' && url.pathname === '/api/admin/products') return json(res, 200, domain.upsertProduct(await readBody(req)));
-        if (req.method === 'GET' && url.pathname === '/api/admin/orders') return json(res, 200, domain.adminOrders());
-        m = url.pathname.match(/^\/api\/admin\/orders\/(\d+)\/status$/);
-        if (req.method === 'POST' && m) { const { status, tracking_code } = await readBody(req); return json(res, 200, domain.setOrderStatus(Number(m[1]), status, tracking_code || null)); }
-        if (req.method === 'GET' && url.pathname === '/api/admin/coupons') return json(res, 200, domain.listCoupons());
-        if (req.method === 'POST' && url.pathname === '/api/admin/coupons') return json(res, 200, domain.upsertCoupon(await readBody(req)));
+        if (req.method === 'GET' && url.pathname === '/api/admin/group') return json(res, 200, domain.groupStatus());
+        if (req.method === 'POST' && url.pathname === '/api/admin/group/test') {
+          const g = domain.groupStatus();
+          if (!g.group_id) return json(res, 200, { ...g, test: { ok: false, error: 'group_id_not_configured' } });
+          try { const chat = await bot.api('getChat', { chat_id: g.group_id });
+            if (chat.title) domain.updateSettings({ group_name: chat.title });
+            return json(res, 200, { ...domain.groupStatus(), test: { ok: true, title: chat.title || null, type: chat.type || null } });
+          } catch (e) { return json(res, 200, { ...g, test: { ok: false, error: e.message } }); }
+        }
         if (req.method === 'GET' && url.pathname === '/api/admin/missions') return json(res, 200, domain.listMissions());
         if (req.method === 'POST' && url.pathname === '/api/admin/missions') return json(res, 200, domain.upsertMission(await readBody(req)));
+        m = url.pathname.match(/^\/api\/admin\/missions\/(\d+)\/complete$/);
+        if (req.method === 'POST' && m) { const { user_id, note } = await readBody(req); return json(res, 200, domain.completeMissionManually(Number(user_id), Number(m[1]), note || '')); }
         if (req.method === 'GET' && url.pathname === '/api/admin/campaigns') return json(res, 200, domain.listCampaigns());
         if (req.method === 'POST' && url.pathname === '/api/admin/campaigns') return json(res, 200, domain.upsertCampaign(await readBody(req)));
         if (req.method === 'GET' && url.pathname === '/api/admin/fraud') return json(res, 200, domain.adminFraud());

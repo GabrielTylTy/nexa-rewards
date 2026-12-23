@@ -124,11 +124,17 @@ function migrate(db) {
   addCol('wallets','store_credit_cents','INTEGER NOT NULL DEFAULT 0');
   addCol('wallets','total_promo_cents','INTEGER NOT NULL DEFAULT 0');
   addCol('withdrawals','holder_name','TEXT');
+  addCol('withdrawals','fee_cents','INTEGER NOT NULL DEFAULT 0');
+  addCol('withdrawals','net_amount_cents','INTEGER');
   addCol('missions','description','TEXT'); addCol('missions','period',"TEXT NOT NULL DEFAULT 'special'");
   addCol('missions','goal_type',"TEXT NOT NULL DEFAULT 'referrals'");
   addCol('missions','goal_target','INTEGER NOT NULL DEFAULT 1');
   addCol('missions','starts_at','TEXT'); addCol('missions','ends_at','TEXT');
   addCol('missions','image_url','TEXT');
+  addCol('missions','level',"TEXT NOT NULL DEFAULT 'Bronze'");
+  addCol('missions','seed_key','TEXT');
+  addCol('users','group_member_status','TEXT');
+  addCol('users','group_last_checked_at','TEXT');
   // Amplia status de saque reconstruindo a tabela só se o CHECK antigo existir.
   const wsql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='withdrawals'").get()?.sql || '';
   if (!wsql.includes('payment_processing')) {
@@ -137,15 +143,15 @@ function migrate(db) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL REFERENCES users(id),
       amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
-      cpf_last4 TEXT, pix_key TEXT NOT NULL, pix_key_type TEXT, holder_name TEXT,
+      cpf_last4 TEXT, pix_key TEXT NOT NULL, pix_key_type TEXT, holder_name TEXT, fee_cents INTEGER NOT NULL DEFAULT 0, net_amount_cents INTEGER,
       status TEXT NOT NULL DEFAULT 'pending_manual'
         CHECK(status IN ('pending_manual','in_analysis','approved_pending_payout','payment_processing','paid','rejected','payment_failed')),
       risk_score INTEGER NOT NULL DEFAULT 0,
       admin_note TEXT, payout_reference TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')), decided_at TEXT, paid_at TEXT
     );
-    INSERT INTO withdrawals_new(id,user_id,amount_cents,cpf_last4,pix_key,pix_key_type,holder_name,status,risk_score,admin_note,payout_reference,created_at,decided_at,paid_at)
-      SELECT id,user_id,amount_cents,cpf_last4,pix_key,pix_key_type,holder_name,status,risk_score,admin_note,payout_reference,created_at,decided_at,paid_at FROM withdrawals;
+    INSERT INTO withdrawals_new(id,user_id,amount_cents,cpf_last4,pix_key,pix_key_type,holder_name,fee_cents,net_amount_cents,status,risk_score,admin_note,payout_reference,created_at,decided_at,paid_at)
+      SELECT id,user_id,amount_cents,cpf_last4,pix_key,pix_key_type,holder_name,fee_cents,net_amount_cents,status,risk_score,admin_note,payout_reference,created_at,decided_at,paid_at FROM withdrawals;
     DROP TABLE withdrawals; ALTER TABLE withdrawals_new RENAME TO withdrawals;
     CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status,id DESC);
     PRAGMA foreign_keys=ON;`);
@@ -240,6 +246,26 @@ function migrate(db) {
   CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id,id DESC);
   CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id,id DESC);
   CREATE INDEX IF NOT EXISTS idx_products_active ON products(active,category_id);
+  -- Tabelas históricas de loja/pedidos acima são preservadas apenas para não apagar
+  -- dados antigos; nenhuma rota/menu atual de e-commerce as utiliza.
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_missions_seed_key ON missions(seed_key) WHERE seed_key IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS user_activity_days (
+    user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL,
+    PRIMARY KEY(user_id,day)
+  );
+  CREATE TABLE IF NOT EXISTS user_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id), type TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_events_user_type ON user_events(user_id,type,id DESC);
+  CREATE TABLE IF NOT EXISTS group_membership_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER REFERENCES users(id), group_id TEXT, status TEXT,
+    is_member INTEGER, error TEXT,
+    checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_checks_user ON group_membership_checks(user_id,id DESC);
   `);
 
 }
