@@ -18,6 +18,9 @@ services:
         sync: false
       - key: SESSION_SECRET
         generateValue: true
+      # HMAC do CPF (não rotacionar depois de usuários verificados)
+      - key: CPF_HASH_SECRET
+        generateValue: true
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_BOT_USERNAME
