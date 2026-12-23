@@ -4,14 +4,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { loadEnv } = require('./env'); loadEnv();
-const { openDatabase } = require('./db');
+const { openDatabaseFromEnv } = require('./db');
 const { Domain } = require('./domain');
 const { MercadoPagoService, processMercadoPagoWebhook } = require('./mercadopago');
 const { TelegramBot, TERMS } = require('./telegram');
 
 function createApp(env = process.env) {
-  const dbPath = env.DATABASE_PATH || path.join(__dirname, '..', 'data', 'indique-e-ganhe.sqlite');
-  const db = openDatabase(dbPath);
+  const db = openDatabaseFromEnv(env); // DATABASE_URL=postgres:// -> Neon; senão SQLite
   const domain = new Domain(db, env);
   const mp = new MercadoPagoService(env);
   const bot = new TelegramBot({ domain, mp, env });
@@ -49,7 +48,7 @@ function createApp(env = process.env) {
     const url = new URL(req.url, 'http://localhost');
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
-        return json(res, 200, { ok: true, telegram_configured: bot.configured, mercadopago_configured: mp.configured,
+        return json(res, 200, { ok: true, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
           payouts_enabled: mp.payoutsEnabled, payouts_limitation: mp.payoutsEnabled ? 'contrato precisa validação' : 'Payouts não habilitados; saque aprovado aguarda pagamento manual', campaign_available_cents: domain.campaignAvailableCents() });
       }
       if (req.method === 'GET' && url.pathname === '/terms') return json(res, 200, { terms: TERMS });

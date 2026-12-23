@@ -281,4 +281,19 @@ function tx(db, fn) {
   try { const r = fn(); db.exec('COMMIT'); return r; }
   catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
 }
-module.exports = { openDatabase, tx };
+
+// Seleção de persistência: DATABASE_URL=postgres://... (Neon) usa Postgres
+// externo persistente; sem ela, SQLite local (comportamento atual).
+function openDatabaseFromEnv(env = process.env) {
+  const url = String(env.DATABASE_URL || '').trim();
+  if (url) {
+    if (!/^postgres(ql)?:\/\//i.test(url))
+      throw new Error('DATABASE_URL definida mas não é Postgres (postgres:// ou postgresql://)');
+    return require('./postgres').openPostgresDatabase(url);
+  }
+  const filename = env.DATABASE_PATH || path.join(__dirname, '..', 'data', 'indique-e-ganhe.sqlite');
+  const db = openDatabase(filename);
+  db.kind = 'sqlite';
+  return db;
+}
+module.exports = { openDatabase, openDatabaseFromEnv, tx };
