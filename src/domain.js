@@ -429,6 +429,55 @@ class Domain {
       return this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id);
     });
   }
+  /** Saques aguardando confirmação do provedor (polling Efí). */
+  processingWithdrawals() {
+    return this.db.prepare("SELECT * FROM withdrawals WHERE status='payment_processing' ORDER BY id LIMIT 50").all();
+  }
+  /**
+   * Banco creditou (Efí REALIZADO): marca pago uma única vez e avisa o
+   * usuário no Telegram. Idempotente — polling repetido não debita de novo
+   * nem repete o aviso. Sem trava de Receita/conta ativa: o dinheiro já
+   * saiu, travar aqui só prenderia o saldo bloqueado e arriscaria repagar.
+   */
+  confirmPayoutPaid(id, reference = '') {
+    const ref = String(reference || '').trim() || `payout:${id}`;
+    const result = tx(this.db, () => {
+      const w = this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id);
+      if (!w) throw new Error('Saque não encontrado');
+      if (w.status === 'paid') return { status: 'already_paid', withdrawal: w };
+      if (!['payment_processing', 'approved_pending_payout', 'payment_failed'].includes(w.status))
+        return { status: 'not_processing', withdrawal: w };
+      const upd = this.db.prepare("UPDATE withdrawals SET status='paid',payout_reference=?,paid_at=datetime('now') WHERE id=? AND status=?")
+        .run(ref, id, w.status);
+      if (!upd.changes) return { status: 'already_paid', withdrawal: this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id) };
+      this.db.prepare('UPDATE wallets SET blocked_cents=blocked_cents-?,total_withdrawn_cents=total_withdrawn_cents+? WHERE user_id=?')
+        .run(w.amount_cents, w.amount_cents, w.user_id);
+      this.ledger(w.user_id, 'withdrawal_paid', 'blocked', -w.amount_cents, 'withdrawal', id, `withdrawal-paid:${id}`, 'Saque creditado pelo banco (Pix confirmado)');
+      this.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
+        .run(id, ref, 'completed', 'Pix creditado e confirmado pelo provedor');
+      this.audit('withdrawal.payout_confirmed', 'withdrawal', id, ref);
+      return { status: 'paid', withdrawal: this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id) };
+    });
+    if (result.status === 'paid') {
+      const w = result.withdrawal;
+      const net = w.net_amount_cents ?? w.amount_cents;
+      this.notify(w.user_id, 'withdrawal_paid',
+        `✅ <b>Saque creditado!</b>\nValor líquido: <b>${brl(net)}</b> caiu na sua chave Pix CPF final ${w.cpf_last4 || '----'}.\nSaque #${w.id} concluído. Qualquer informação ou dúvida, só falar com o suporte.`);
+    }
+    return result;
+  }
+  /** Provedor recusou/devolveu: volta p/ aprovado aguardando pagamento manual. */
+  failProcessingPayout(id, detail = '') {
+    return tx(this.db, () => {
+      const w = this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id);
+      if (!w || w.status !== 'payment_processing') return { status: 'not_processing', withdrawal: w || null };
+      this.db.prepare("UPDATE withdrawals SET status='approved_pending_payout' WHERE id=? AND status='payment_processing'").run(id);
+      this.db.prepare('INSERT INTO payout_transactions(withdrawal_id,status,detail) VALUES(?,?,?)')
+        .run(id, 'error', String(detail || 'Payout recusado/devolvido pelo provedor; aguardando pagamento manual').slice(0, 500));
+      this.audit('withdrawal.payout_failed', 'withdrawal', id, String(detail || '').slice(0, 500));
+      return { status: 'approved_pending_payout', withdrawal: this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id) };
+    });
+  }
 
   createDeposit(userId, amountCents) {
     const amount = Number(amountCents);

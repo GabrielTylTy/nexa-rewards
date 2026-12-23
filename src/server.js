@@ -21,6 +21,31 @@ function createApp(env = process.env) {
   let syncing = false;
   const syncAllDeposits = async (list) => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of (list ?? domain.allPendingDeposits())) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } } finally { syncing = false; } };
   const syncLoop=async()=>{ const list=mp.configured?domain.allPendingDeposits():[]; const had=list.length>0; if(had) await syncAllDeposits(list); setTimeout(syncLoop, had?5000:20000).unref?.(); }; setTimeout(syncLoop,5000).unref?.();
+  // Saque Efí em payment_processing: consulta a Efí até REALIZADO, marca
+  // pago e avisa o usuário no Telegram (confirmPayoutPaid notifica 1x).
+  // Recusado/devolvido volta p/ pagamento manual; erro de rede mantém
+  // processing e o próximo ciclo tenta de novo. Sem sobreposição.
+  let syncingPayouts = false;
+  const syncProcessingWithdrawals = async () => {
+    if (!efi.payoutsEnabled || !efi.configured || syncingPayouts) return 0;
+    const list = domain.processingWithdrawals();
+    if (!list.length) return 0;
+    syncingPayouts = true;
+    try {
+      for (const w of list) {
+        try {
+          const p = await efi.getPayout(w.id);
+          if (p.status === 'completed') domain.confirmPayoutPaid(w.id, String(p.id || p.id_envio || ''));
+          else if (p.status === 'error') domain.failProcessingPayout(w.id, 'Payout recusado/devolvido pela Efí; aguardando pagamento manual');
+          // processing/not_found: aguarda próximo ciclo (nunca marca pago)
+        } catch { /* rede/auth: mantém payment_processing, retry no próximo ciclo */ }
+      }
+    } finally { syncingPayouts = false; }
+    return list.length;
+  };
+  const payoutLoop = async () => { let had = 0; try { had = await syncProcessingWithdrawals(); } catch {}
+    setTimeout(payoutLoop, had ? 5000 : 20000).unref?.(); };
+  setTimeout(payoutLoop, 5000).unref?.();
   const secret = env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'); // sem segredo fixo conhecido: sessão só vale neste processo
   if (env.SESSION_SECRET && env.SESSION_SECRET.length < 32) console.warn('[segurança] SESSION_SECRET curto (<32 caracteres); gere um segredo longo');
   const adminPassword = env.ADMIN_PASSWORD || '';
@@ -103,6 +128,7 @@ function createApp(env = process.env) {
           req.on('data', c => { bytes += c.length; if (bytes > 65536) req.destroy(); });
           req.on('end', resolve); req.on('error', resolve); req.on('close', resolve); });
         if (res.writableEnded || res.destroyed) return;
+        syncProcessingWithdrawals().catch(() => {}); // banco creditou: confere e avisa já, sem esperar o polling
         return json(res, 200, { ok: true });
       }
       if (req.method === 'POST' && url.pathname === '/api/admin/login') {
@@ -205,16 +231,13 @@ function createApp(env = process.env) {
           if (!claim.changes) return json(res, 409, { error: 'Saque já está sendo processado' });
           try {
             const payout = await payoutProvider().createPayout(w);
-            // Só marca pago com confirmação efetiva do provedor.
+            // Só marca pago com confirmação efetiva do provedor (+ aviso no Telegram).
             if (payout && ['approved','paid','completed'].includes(String(payout.status))) {
-              w = domain.decideWithdrawal(w.id, 'mark_paid', String(payout.id || 'payout'));
+              w = domain.confirmPayoutPaid(w.id, String(payout.id || 'payout')).withdrawal;
               return json(res, 200, { withdrawal: w, payout });
             }
             if (payout && ['error','rejected','canceled','cancelled','failed'].includes(String(payout.status))) {
-              domain.db.prepare("UPDATE withdrawals SET status='approved_pending_payout' WHERE id=? AND status='payment_processing'").run(w.id);
-              domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
-                .run(w.id, payout.id ? String(payout.id) : null, String(payout.status), 'Payout recusado pelo provedor; aguardando pagamento manual');
-              w = domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(w.id);
+              w = domain.failProcessingPayout(w.id, `Payout ${payout.status}${payout.id ? ` (${payout.id})` : ''} recusado pelo provedor; aguardando pagamento manual`).withdrawal;
               return json(res, 200, { withdrawal: w, payout: { ...payout, limitation: 'Payout recusado pelo provedor; saque permanece aprovado para pagamento manual.' } });
             }
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
@@ -252,7 +275,7 @@ function createApp(env = process.env) {
     }
   });
   server.headersTimeout = 15000; server.requestTimeout = 60000; server.keepAliveTimeout = 5000;
-  return { server, db, domain, mp, efi, bot };
+  return { server, db, domain, mp, efi, bot, syncProcessingWithdrawals };
 }
 
 if (require.main === module) {

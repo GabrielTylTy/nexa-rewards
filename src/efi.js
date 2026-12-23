@@ -103,6 +103,32 @@ class EfiService {
   /** idEnvio determinístico (idempotência): mesmo saque = mesmo idEnvio. */
   static idEnvio(withdrawalId) { return `nexa${String(withdrawalId).padStart(20, '0')}`; }
 
+  /**
+   * Consulta o envio pelo idEnvio (polling de saque payment_processing).
+   * REALIZADO -> completed; NAO_REALIZADO/REJEITADO/DEVOLVIDO -> error;
+   * EM_PROCESSAMENTO -> processing; 404 -> not_found (envio nunca chegou
+   * à Efí: mantém processing p/ admin tentar de novo, nunca marca pago).
+   */
+  async getPayout(withdrawalId) {
+    if (!this.payoutsEnabled || !this.configured) {
+      throw Object.assign(new Error('Envio Pix Efí não habilitado/configurado; consulta de saque não realizada.'),
+        { code: 'EFI_NOT_ENABLED' });
+    }
+    const idEnvio = EfiService.idEnvio(withdrawalId);
+    const get = token => this.request(`/v2/gn/pix/enviados/id-envio/${idEnvio}`,
+      { headers: { Authorization: `Bearer ${token}` } });
+    let res = await get(await this.accessToken());
+    if (res.status === 401) { this._token = null; res = await get(await this.accessToken()); }
+    if (res.status === 404) return { id: idEnvio, id_envio: idEnvio, status: 'not_found', raw: res.data || {} };
+    if (res.status >= 300) {
+      const detail = res.data?.mensagem || res.data?.message || res.data?.nome || '';
+      throw Object.assign(new Error(`Efí recusou a consulta do envio Pix (HTTP ${res.status}${detail ? `: ${detail}` : ''}).`),
+        { code: 'EFI_QUERY_FAILED', status: res.status });
+    }
+    const data = res.data || {};
+    return { id: data.e2eId || data.endToEndId || idEnvio, id_envio: idEnvio, status: mapStatus(data.status), raw: data };
+  }
+
   async createPayout(withdrawal = null) {
     if (!this.payoutsEnabled || !this.configured) {
       throw Object.assign(new Error('Envio Pix Efí não habilitado/configurado (EFI_PAYOUTS_ENABLED, credenciais, certificado e EFI_PAYER_PIX_KEY); saque permanece para pagamento manual após aprovação.'),
@@ -147,11 +173,9 @@ class EfiService {
     // EM_PROCESSAMENTO não é pago: consulta uma vez pelo idEnvio.
     if (status === 'processing') {
       try {
-        const token = await this.accessToken();
-        const q = await this.request(`/v2/gn/pix/enviados/id-envio/${idEnvio}`,
-          { headers: { Authorization: `Bearer ${token}` } });
-        if (q.status < 300 && q.data?.status) { data = { ...data, ...q.data }; status = mapStatus(q.data.status); }
-      } catch { /* mantém processing; webhook/painel conferem depois */ }
+        const q = await this.getPayout(w.id);
+        if (q.status !== 'not_found') { data = { ...data, ...q.raw }; status = q.status; }
+      } catch { /* mantém processing; polling/webhook conferem depois */ }
     }
     return { id: data.e2eId || data.endToEndId || idEnvio, id_envio: idEnvio, status, raw: data };
   }
