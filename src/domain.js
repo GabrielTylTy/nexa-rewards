@@ -156,7 +156,6 @@ class Domain {
           if (recent >= 20) { this.alert(referrer.id, 'referral_velocity', 'high', `${recent} indicações em 1h`); this.bumpRisk(referrer.id, 30); }
         }
       }
-      this.notify(id, 'welcome', 'Cadastro concluído. Qualquer informação ou dúvida, só falar com o suporte.');
       return { user: this.userById(id), created: true, referral };
     });
   }
