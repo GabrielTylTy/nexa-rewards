@@ -12,6 +12,10 @@ services:
       # Segredos: preencher só no painel do Render (sync: false), nunca no código/chat.
       - key: ADMIN_PASSWORD
         sync: false
+      # Postgres externo persistente (Neon): colar a connection string pooled
+      # direto no painel do Render. Sem ela, volta ao SQLite efêmero do Free.
+      - key: DATABASE_URL
+        sync: false
       - key: SESSION_SECRET
         generateValue: true
       - key: TELEGRAM_BOT_TOKEN
