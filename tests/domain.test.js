@@ -101,7 +101,7 @@ test('payouts desabilitados não simulam transferência', async () => {
 });
 
 
-test('regra inicial: R$ 0,50 por indicação, primeiro saque após 5 e teto de R$ 2,50 por saque', () => {
+test('regra inicial: R$ 0,50, primeiro saque após 5, taxa 25% e faixa Bronze de R$ 2,50', () => {
   const db = openDatabase(':memory:');
   const domain = new Domain(db, { RETENTION_HOURS: '0', CAMPAIGN_BUDGET_CENTS: '10000' });
   assert.equal(domain.settingInt('reward_cents'), 50);
@@ -115,7 +115,10 @@ test('regra inicial: R$ 0,50 por indicação, primeiro saque após 5 e teto de R
   assert.equal(domain.wallet(a.id).available_cents, 250);
   assert.throws(() => domain.requestWithdrawal(a.id, 300), /Teto de saque/);
   const w = domain.requestWithdrawal(a.id, 250);
+  assert.equal(w.fee_cents, 63); assert.equal(w.net_amount_cents, 187);
   domain.decideWithdrawal(w.id, 'approve');
   domain.decideWithdrawal(w.id, 'mark_paid', 'pix-1');
+  assert.equal(domain.withdrawalAllowance(a.id).remaining_cents, 0);
+  assert.throws(() => domain.requestWithdrawal(a.id, 250), /Limite de saque do nível Bronze/);
   assert.throws(() => domain.requestWithdrawal(a.id, 2050), /Teto de saque/);
 });

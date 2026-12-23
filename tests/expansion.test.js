@@ -3,6 +3,7 @@ const test = require('node:test'); const assert = require('node:assert/strict');
 const { openDatabase } = require('../src/db');
 const { Domain } = require('../src/domain');
 const { createApp } = require('../src/server');
+const { TelegramBot } = require('../src/telegram');
 
 function setup(env = {}) {
   const db = openDatabase(':memory:');
@@ -46,30 +47,74 @@ test('teto de lançamento individual de R$25 em crédito promocional/missão', (
   assert.throws(() => domain.upsertMission({ title: 'X', reward_cents: 2600 }), /teto/);
 });
 
-test('loja: categoria/produto/carrinho/cupom/pedido/cashback separado/estoque', () => {
-  const { domain } = setup({ CASHBACK_PERCENT: '10', CASHBACK_BUDGET_CENTS: '10000' });
+test('sem loja/e-commerce e faixas de saque por nível aprovado', () => {
+  const { domain } = setup();
+  const a = domain.registerUser({ telegramId: '1', username: 'ana' }).user;
+  addReferrals(domain, a, 5, 100);
+  domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  assert.equal(domain.withdrawalAllowance(a.id).limit_cents, 250);
+  const w = domain.requestWithdrawal(a.id, 250);
+  assert.equal(w.fee_cents, 63); assert.equal(w.net_amount_cents, 187);
+  // pendente já consome a faixa bruta
+  assert.equal(domain.withdrawalAllowance(a.id).remaining_cents, 0);
+  domain.decideWithdrawal(w.id, 'approve'); domain.decideWithdrawal(w.id, 'mark_paid', 'pix-1');
+  assert.throws(() => domain.requestWithdrawal(a.id, 250), /Limite de saque do nível Bronze/);
+  // sobe para Prata só com aprovação manual: libera 2ª faixa (total R$ 5,00)
+  addReferrals(domain, a, 6, 200);
+  const req = domain.adminLevelRequests().find(r => r.to_level === 'Prata');
+  domain.decideLevelRequest(req.id, 'approve');
+  const allowance = domain.withdrawalAllowance(a.id);
+  assert.equal(allowance.bands, 2); assert.equal(allowance.limit_cents, 500); assert.equal(allowance.remaining_cents, 250);
+  const w2 = domain.requestWithdrawal(a.id, 250);
+  assert.equal(w2.status, 'pending_manual');
+  const d = domain.dashboard();
+  assert.equal('orders' in d, false); assert.equal('products_active' in d, false);
+});
+
+test('seed idempotente das 20 missões por nível, critérios e campanha manual', () => {
+  const { db, domain } = setup();
+  assert.equal(domain.listMissions().filter(m => m.seed_key).length, 20);
+  new Domain(db, { RETENTION_HOURS: '0' }); // reabrir não duplica
+  assert.equal(domain.listMissions().filter(m => m.seed_key).length, 20);
+  for (const level of ['Bronze','Prata','Ouro','Diamante','Elite'])
+    assert.equal(domain.listMissions().filter(m => m.level === level && m.seed_key).length, 4, level);
   const a = domain.registerUser({ telegramId: '1' }).user;
-  const cat = domain.upsertCategory({ name: 'Cursos' });
-  const prod = domain.upsertProduct({ name: 'Curso Bot', price_cents: 10000, stock: 5, kind: 'physical', category_id: cat.id });
-  domain.upsertCoupon({ code: 'BEMVINDO10', discount_percent: 10, max_uses: 5 });
-  domain.addToCart(a.id, prod.id, 2);
-  const order = domain.checkout(a.id, { couponCode: 'bemvindo10' });
-  assert.equal(order.subtotal_cents, 20000);
-  assert.equal(order.discount_cents, 2000);
-  assert.equal(order.total_cents, 18000);
-  assert.equal(domain.listProducts({ activeOnly: false })[0].stock, 3);
-  domain.attachOrderProvider(order.id, 'pay-order-1');
-  const paid = domain.confirmOrderByProviderPayment('pay-order-1', 18000);
-  assert.equal(paid.status, 'paid');
-  assert.equal(paid.order.cashback_cents, 1800);
-  assert.equal(domain.wallet(a.id).cashback_cents, 1800);
-  assert.equal(domain.wallet(a.id).available_cents, 0); // cashback não sacável
-  assert.equal(domain.confirmOrderByProviderPayment('pay-order-1', 18000).status, 'already_processed');
-  // cancelamento devolve estoque
-  domain.addToCart(a.id, prod.id, 1);
-  const o2 = domain.checkout(a.id, {});
-  domain.setOrderStatus(o2.id, 'cancelled');
-  assert.equal(domain.listProducts({ activeOnly: false })[0].stock, 3);
+  const byKey = Object.fromEntries(domain.listMissions(a.id).map(m => [m.seed_key, m]));
+  assert.equal(byKey['default:bronze:1'].goal_type, 'deposit'); // opcional
+  domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  assert.equal(domain.claimMission(a.id, byKey['default:bronze:2'].id).status, 'completed');
+  domain.recordEvent(a.id, 'profile'); domain.recordEvent(a.id, 'wallet'); domain.recordEvent(a.id, 'referrals');
+  assert.equal(domain.claimMission(a.id, byKey['default:bronze:3'].id).status, 'completed');
+  assert.equal(domain.claimMission(a.id, byKey['default:bronze:4'].id).status, 'completed');
+  assert.throws(() => domain.claimMission(a.id, byKey['default:prata:2'].id), /nível Prata/);
+  assert.throws(() => domain.claimMission(a.id, byKey['default:bronze:1'].id), /Meta da missão/);
+  const dep = domain.createDeposit(a.id, 100); domain.attachDepositProvider(dep.id, 'dep-mission');
+  domain.confirmDepositByProviderPayment('dep-mission', 100);
+  assert.equal(domain.claimMission(a.id, byKey['default:bronze:1'].id).status, 'completed');
+  // campanha manual: usuário não se autovalida; admin valida
+  const camp = domain.upsertMission({ title: 'Campanha teste', level: 'Bronze', goal_type: 'campaign_manual', goal_target: 1 });
+  assert.throws(() => domain.claimMission(a.id, camp.id), /validação do administrador/);
+  assert.equal(domain.completeMissionManually(a.id, camp.id).status, 'completed');
+});
+
+test('grupo oficial: registro de verificações e status', () => {
+  const { domain } = setup();
+  const a = domain.registerUser({ telegramId: '1' }).user;
+  domain.updateSettings({ group_id: '-100123', group_name: 'Grupo Teste' });
+  domain.recordGroupCheck(a.id, { groupId: '-100123', status: 'left', isMember: false });
+  let g = domain.groupStatus();
+  assert.equal(g.integration_status, 'configured'); assert.equal(g.non_members, 1);
+  domain.recordGroupCheck(a.id, { groupId: '-100123', status: 'member', isMember: true });
+  g = domain.groupStatus();
+  assert.equal(g.members, 1); assert.equal(g.recent_checks.length, 2);
+  assert.equal(domain.userById(a.id).group_member_status, 'member');
+});
+
+test('menu principal exato, depósito dentro da carteira e sem loja', () => {
+  const { domain } = setup();
+  const bot = new TelegramBot({ domain, mp: { configured: false }, env: {} });
+  const labels = bot.menu().inline_keyboard.flat().map(b => b.text.replace(/^\S+\s/, ''));
+  assert.deepEqual(labels, ['Meu perfil','Minhas indicações','Minha carteira','Sacar dinheiro','Meu nível','Missões','Ranking','Histórico financeiro','Grupo oficial','Suporte']);
 });
 
 test('missões/campanhas configuráveis e ranking por período', () => {
@@ -109,7 +154,7 @@ test('HTTP: login, seções admin e Aprovar e Pagar sem payouts não marca pago'
     assert.equal(login.status, 200);
     const cookie = login.headers.get('set-cookie').split(';')[0];
     const auth = { headers: { 'Content-Type': 'application/json', Cookie: cookie } };
-    for (const path of ['dashboard', 'levels', 'users', 'withdrawals', 'referrals', 'categories', 'products', 'orders', 'coupons', 'missions', 'campaigns', 'fraud', 'audit', 'notifications', 'ranking?period=week']) {
+    for (const path of ['dashboard', 'levels', 'users', 'withdrawals', 'referrals', 'group', 'missions', 'campaigns', 'fraud', 'audit', 'notifications', 'ranking?period=week']) {
       const res = await fetch(`${base}/api/admin/${path}`, auth);
       assert.equal(res.status, 200, path);
     }
@@ -121,6 +166,12 @@ test('HTTP: login, seções admin e Aprovar e Pagar sem payouts não marca pago'
     assert.equal(domain.wallet(a.id).total_withdrawn_cents, 0);
     const html = await (await fetch(`${base}/admin`)).text();
     assert.match(html, /Aprovação de níveis/);
+    assert.match(html, /Grupo oficial/);
+    assert.doesNotMatch(html, /Loja|Pedidos|Produtos|Cupons/);
+    for (const path of ['categories','products','orders','coupons']) {
+      const res = await fetch(`${base}/api/admin/${path}`, auth);
+      assert.equal(res.status, 404, path);
+    }
   } finally {
     await new Promise(r => app.server.close(r));
   }
