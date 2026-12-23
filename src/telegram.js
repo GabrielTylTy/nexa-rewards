@@ -316,11 +316,11 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
       if (!rows.length) return this.send(chatId, '🎯 Nenhuma missão ativa no momento.', { reply_markup: this.backKeyboard() });
       const levels = [...new Set(rows.map(m => m.level))];
       const text = levels.map(level => `<b>${level}</b>\n` + rows.filter(m => m.level === level)
-        .map(m => `${m.completed ? '✅' : m.unlocked ? '🎯' : '🔒'} ${m.title} (${Math.min(m.progress, m.goal_target)}/${m.goal_target})${m.goal_type === 'campaign_manual' && !m.completed ? ' • validação admin' : ''}${m.reward_cents ? ' • ' + brl(m.reward_cents) + ' promo' : ''}`)
+        .map(m => `${m.completed ? '✅' : m.unlocked ? '🎯' : '🔒'} ${m.title} (${Math.min(m.progress, m.goal_target)}/${m.goal_target})${m.reward_cents ? ' • ' + brl(m.reward_cents) + ' promo' : ''}`)
         .join('\n')).join('\n\n');
       const kb = rows.filter(m => m.unlocked && !m.completed).slice(0, 20)
         .map(m => [{ text: `Resgatar: ${m.title}`.slice(0, 60), callback_data: `claim:${m.id}` }]);
-      return this.send(chatId, `🎯 <b>Missões por nível</b>\nDepósito é opcional e nunca libera saque/evolução. Missões de campanha dependem de validação do administrador.\n\n${text}`, { reply_markup: this.backKeyboard(kb) });
+      return this.send(chatId, `🎯 <b>Missões por nível</b>\nComplete as missões do seu nível para avançar.\n\n${text}`, { reply_markup: this.backKeyboard(kb) });
     }
     if (action.startsWith('claim:')) {
       try {

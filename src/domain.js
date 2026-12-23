@@ -22,22 +22,22 @@ const DEFAULT_MISSIONS = [
   ['Bronze','Complete seu perfil','Valide CPF e chave Pix no bot.','profile',1],
   ['Bronze','Entre no grupo oficial','Entre no grupo oficial pelo link do bot e confirme a participação para ganhar R$ 0,10.','group',1,10],
   ['Bronze','Primeiro convite','Abra/compartilhe seu link exclusivo de indicação.','share_link',1],
-  ['Prata','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Prata','Depósito Prata','Tenha R$ 15,00 em depósitos Pix confirmados acumulados para concluir esta missão.','deposit',1500],
   ['Prata','Convide novos participantes','Alcance 5 indicações válidas acumuladas.','referrals',5],
   ['Prata','Presença diária','Acesse o bot em 5 dias diferentes.','active_days',5],
-  ['Prata','Missão de comunidade','Participe de uma campanha oficial validada pelo administrador.','campaign_manual',1],
-  ['Ouro','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Prata','Missão de comunidade','Participe de uma campanha oficial da comunidade.','campaign_manual',1],
+  ['Ouro','Depósito Ouro','Tenha R$ 20,00 em depósitos Pix confirmados acumulados para concluir esta missão.','deposit',2000],
   ['Ouro','Expanda sua rede','Alcance 15 indicações válidas acumuladas.','referrals',15],
   ['Ouro','Consistência','Acesse o bot em 10 dias diferentes.','active_days',10],
-  ['Ouro','Desafio especial','Conclua uma campanha validada pelo administrador.','campaign_manual',1],
-  ['Diamante','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Ouro','Desafio especial','Conclua uma campanha oficial.','campaign_manual',1],
+  ['Diamante','Depósito Diamante','Tenha R$ 30,00 em depósitos Pix confirmados acumulados para concluir esta missão.','deposit',3000],
   ['Diamante','Comunidade ativa','Alcance 30 indicações válidas acumuladas.','referrals',30],
   ['Diamante','Participação contínua','Acesse o bot em 15 dias diferentes.','active_days',15],
-  ['Diamante','Desafio Diamante','Conclua uma missão especial validada pelo administrador.','campaign_manual',1],
-  ['Elite','Movimente sua carteira','Realize uma movimentação voluntária confirmada. Opcional para saque/evolução.','deposit',1],
+  ['Diamante','Desafio Diamante','Conclua uma missão especial.','campaign_manual',1],
+  ['Elite','Depósito Elite','Tenha R$ 45,00 em depósitos Pix confirmados acumulados para concluir esta missão.','deposit',4500],
   ['Elite','Rede consolidada','Alcance 50 indicações válidas acumuladas.','referrals',50],
   ['Elite','Fidelidade','Acesse o bot em 30 dias diferentes.','active_days',30],
-  ['Elite','Desafio Elite','Conclua uma campanha especial com validação administrativa.','campaign_manual',1]
+  ['Elite','Desafio Elite','Conclua uma campanha especial.','campaign_manual',1]
 ].map(([level,title,description,goal_type,goal_target,reward_cents=0],i)=>({level,title,description,goal_type,goal_target,reward_cents,seed_key:`default:${level.toLowerCase()}:${i%4+1}`}));
 const brl = cents => (Number(cents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const nowIso = () => new Date().toISOString();
@@ -550,7 +550,12 @@ class Domain {
       VALUES(?,?,?,'special',?,?,?,?,1)`);
     for (const m of DEFAULT_MISSIONS) stmt.run(m.title, m.description, m.reward_cents, m.goal_type, m.goal_target, m.level, m.seed_key);
     this.db.prepare("UPDATE missions SET title=?,description=?,goal_type=?,goal_target=? WHERE seed_key='default:bronze:1'").run('Faça seu primeiro depósito','Deposite R$ 10,00 via Pix confirmado para concluir esta missão e liberar a próxima.','deposit',1000);
+    this.db.prepare("UPDATE missions SET title=?,description=?,goal_type='deposit',goal_target=? WHERE seed_key='default:prata:1'").run('Depósito Prata','Tenha R$ 15,00 em depósitos Pix confirmados acumulados para concluir esta missão.',1500);
+    this.db.prepare("UPDATE missions SET title=?,description=?,goal_type='deposit',goal_target=? WHERE seed_key='default:ouro:1'").run('Depósito Ouro','Tenha R$ 20,00 em depósitos Pix confirmados acumulados para concluir esta missão.',2000);
+    this.db.prepare("UPDATE missions SET title=?,description=?,goal_type='deposit',goal_target=? WHERE seed_key='default:diamante:1'").run('Depósito Diamante','Tenha R$ 30,00 em depósitos Pix confirmados acumulados para concluir esta missão.',3000);
+    this.db.prepare("UPDATE missions SET title=?,description=?,goal_type='deposit',goal_target=? WHERE seed_key='default:elite:1'").run('Depósito Elite','Tenha R$ 45,00 em depósitos Pix confirmados acumulados para concluir esta missão.',4500);
     this.db.prepare("UPDATE missions SET title=?,description=?,reward_cents=?,goal_type=?,goal_target=? WHERE seed_key='default:bronze:3'").run('Entre no grupo oficial','Entre no grupo oficial pelo link do bot e confirme a participação para ganhar R$ 0,10.',10,'group',1);
+    for (const [k,t,d] of [['default:prata:4','Missão de comunidade','Participe de uma campanha oficial da comunidade.'],['default:ouro:4','Desafio especial','Conclua uma campanha oficial.'],['default:diamante:4','Desafio Diamante','Conclua uma missão especial.'],['default:elite:4','Desafio Elite','Conclua uma campanha especial.']]) this.db.prepare('UPDATE missions SET title=?,description=? WHERE seed_key=?').run(t,d,k);
     return this.db.prepare('SELECT COUNT(*) c FROM missions WHERE seed_key IS NOT NULL').get().c;
   }
   upsertMission(m) {
@@ -603,7 +608,7 @@ class Domain {
       if (m.ends_at && now > m.ends_at) throw new Error('Missão encerrada');
       if (m.goal_type === 'campaign_manual' &&
           !this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(missionId, userId))
-        throw new Error('Missão de campanha aguardando validação do administrador');
+        throw new Error('Missão de campanha aguardando confirmação');
       if (m.level === 'Bronze' && m.seed_key && m.seed_key !== 'default:bronze:1') { const dep = this.db.prepare("SELECT id FROM missions WHERE seed_key='default:bronze:1'").get(); if (dep && !this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(dep.id, userId)) throw new Error('Conclua primeiro a missão de depósito de R$ 10,00 para liberar a próxima missão'); }
       if (this.missionProgress(userId, m) < m.goal_target) throw new Error('Meta da missão ainda não atingida');
       const info = this.db.prepare('INSERT OR IGNORE INTO mission_completions(mission_id,user_id,reward_cents) VALUES(?,?,?)').run(missionId, userId, m.reward_cents);
