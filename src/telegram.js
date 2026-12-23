@@ -300,7 +300,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     }
     if (action === 'deposit') {
       this.states.set(String(from.id), { step: 'deposit_amount' });
-      return this.send(chatId, '💳 <b>Depósito</b>\nDigite o valor em reais para gerar o QR Code Pix. Depósito é opcional, fica em saldo separado e não é requisito para sacar ou evoluir.');
+      return this.send(chatId, '💳 <b>Depósito</b>\nDigite o valor em reais para gerar o QR Code Pix. Valor mínimo: R$ 10,00. O depósito fica em saldo separado.');
     }
     if (action === 'check_channel') return this.checkChannel(chatId, user);
     if (action === 'level' || action === 'request_level') {

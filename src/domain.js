@@ -18,7 +18,7 @@ const LEVELS = [
 ];
 const WITHDRAW_BAND_CENTS = 250;
 const DEFAULT_MISSIONS = [
-  ['Bronze','Movimente sua carteira','Realize um depósito voluntário confirmado. Opcional: nunca é requisito para sacar ou evoluir.','deposit',1],
+  ['Bronze','Faça seu primeiro depósito','Deposite R$ 10,00 via Pix confirmado para concluir esta missão e liberar a próxima.','deposit',1000],
   ['Bronze','Complete seu perfil','Valide CPF e chave Pix no bot.','profile',1],
   ['Bronze','Entre no grupo oficial','Entre no grupo oficial pelo link do bot e confirme a participação para ganhar R$ 0,10.','group',1,10],
   ['Bronze','Primeiro convite','Abra/compartilhe seu link exclusivo de indicação.','share_link',1],
@@ -327,7 +327,7 @@ class Domain {
 
   createDeposit(userId, amountCents) {
     const amount = Number(amountCents);
-    if (!Number.isInteger(amount) || amount < 100) throw new Error('Depósito mínimo de R$ 1,00');
+    if (!Number.isInteger(amount) || amount < 1000) throw new Error('Depósito mínimo de R$ 10,00');
     const info = this.db.prepare('INSERT INTO deposits(user_id,amount_cents) VALUES(?,?)').run(userId, amount);
     return this.db.prepare('SELECT * FROM deposits WHERE id=?').get(Number(info.lastInsertRowid));
   }
@@ -549,6 +549,7 @@ class Domain {
       (title,description,reward_cents,period,goal_type,goal_target,level,seed_key,active)
       VALUES(?,?,?,'special',?,?,?,?,1)`);
     for (const m of DEFAULT_MISSIONS) stmt.run(m.title, m.description, m.reward_cents, m.goal_type, m.goal_target, m.level, m.seed_key);
+    this.db.prepare("UPDATE missions SET title=?,description=?,goal_type=?,goal_target=? WHERE seed_key='default:bronze:1'").run('Faça seu primeiro depósito','Deposite R$ 10,00 via Pix confirmado para concluir esta missão e liberar a próxima.','deposit',1000);
     this.db.prepare("UPDATE missions SET title=?,description=?,reward_cents=?,goal_type=?,goal_target=? WHERE seed_key='default:bronze:3'").run('Entre no grupo oficial','Entre no grupo oficial pelo link do bot e confirme a participação para ganhar R$ 0,10.',10,'group',1);
     return this.db.prepare('SELECT COUNT(*) c FROM missions WHERE seed_key IS NOT NULL').get().c;
   }
@@ -580,7 +581,7 @@ class Domain {
   missionProgress(userId, mission) {
     const one = sql => this.db.prepare(sql).get(userId).c;
     switch (mission.goal_type) {
-      case 'deposit': return one("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='paid'");
+      case 'deposit': return mission.goal_target > 1 ? this.db.prepare("SELECT COALESCE(SUM(amount_cents),0) c FROM deposits WHERE user_id=? AND status='paid'").get(userId).c : one("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='paid'");
       case 'profile': return this.userById(userId)?.verified_at ? 1 : 0;
       case 'group': return ['member','administrator','creator'].includes(this.userById(userId)?.group_member_status) ? 1 : 0;
       case 'explore': return one(`SELECT COUNT(DISTINCT type) c FROM user_events WHERE user_id=?
@@ -603,6 +604,7 @@ class Domain {
       if (m.goal_type === 'campaign_manual' &&
           !this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(missionId, userId))
         throw new Error('Missão de campanha aguardando validação do administrador');
+      if (m.level === 'Bronze' && m.seed_key && m.seed_key !== 'default:bronze:1') { const dep = this.db.prepare("SELECT id FROM missions WHERE seed_key='default:bronze:1'").get(); if (dep && !this.db.prepare('SELECT id FROM mission_completions WHERE mission_id=? AND user_id=?').get(dep.id, userId)) throw new Error('Conclua primeiro a missão de depósito de R$ 10,00 para liberar a próxima missão'); }
       if (this.missionProgress(userId, m) < m.goal_target) throw new Error('Meta da missão ainda não atingida');
       const info = this.db.prepare('INSERT OR IGNORE INTO mission_completions(mission_id,user_id,reward_cents) VALUES(?,?,?)').run(missionId, userId, m.reward_cents);
       if (!info.changes) return { status: 'already_completed' };
