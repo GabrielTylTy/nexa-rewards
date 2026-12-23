@@ -45,6 +45,18 @@ class TelegramBot {
     [{ text: '👥 ENTRAR NO GRUPO', url: this.groupLink() }],
     [{ text: '✅ VERIFICAR PARTICIPAÇÃO', callback_data: 'check_group' }]
   ]); }
+  async sendPhotoBase64(chatId, base64, caption, extra = {}) {
+    if (!this.token || !base64) return null;
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('photo', new Blob([Buffer.from(base64, 'base64')], { type: 'image/png' }), 'pix.png');
+    form.append('caption', caption); form.append('parse_mode', 'HTML');
+    if (extra.reply_markup) form.append('reply_markup', JSON.stringify(extra.reply_markup));
+    const res = await this.fetch(`https://api.telegram.org/bot${this.token}/sendPhoto`, { method: 'POST', body: form });
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) throw new Error(data.description || `Telegram HTTP ${res.status}`);
+    return data.result;
+  }
   async send(chatId, text, extra = {}) {
     return this.api('sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra });
   }
@@ -99,8 +111,8 @@ ${list}`;
     const info = this.domain.levelInfo(userId), a = info.withdrawal_allowance;
     return `⭐ <b>Meu nível: ${info.current}</b>
 Recompensa: ${brl(info.reward_cents)} por indicação válida
-Indicações válidas: ${info.valid_referrals}
-${info.next ? `Próximo nível: ${info.next.name} (${brl(info.next.reward_cents)}) — faltam ${info.next.remaining} indicações válidas.` : 'Você está no nível máximo.'}
+Indicações válidas: ${info.valid_referrals}/${info.referral_cap} neste nível (restam ${info.referrals_remaining})
+${info.next ? `Próximo nível: ${info.next.name} (${brl(info.next.reward_cents)}) — faltam ${info.next.remaining} indicações válidas.` : '🏆 Você chegou ao último nível! Não será mais necessário depositar nada. Não há mais missões disponíveis e tudo que você ganhar por indicação vai direto para sua conta.'}
 Faixas de saque liberadas: ${a.bands} × ${brl(a.band_cents)} = ${brl(a.limit_cents)} (restante ${brl(a.remaining_cents)})
 ${info.pending_request ? `⏳ Evolução para ${info.pending_request.to_level} aguardando aprovação manual.` : 'A evolução nunca é automática: ao cumprir a meta, solicite e aguarde aprovação manual.'}`;
   }
@@ -196,7 +208,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
         }
         const payment = await this.mp.createPixPayment({ depositId: deposit.id, amountCents: amount });
         this.domain.attachDepositProvider(deposit.id, payment.id, payment.qr_code, payment.qr_code_base64, payment.ticket_url);
-        return this.send(msg.chat.id, `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${payment.qr_code || ''}</code>\n\nA confirmação é automática pelo Mercado Pago. Depois de pagar, toque em Minha carteira para atualizar.`, { reply_markup: this.backKeyboard([[{ text: '💼 Minha carteira', callback_data: 'wallet' }]]) });
+        const caption = `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${payment.qr_code || ''}</code>\n\nA confirmação é automática pelo Mercado Pago. Depois de pagar, toque em Minha carteira para atualizar.`; const kb = { reply_markup: this.backKeyboard([[{ text: '📋 Copiar chave Pix', copy_text: { text: payment.qr_code || '' } }], [{ text: '💼 Minha carteira', callback_data: 'wallet' }]]) }; try { const photo = await this.sendPhotoBase64(msg.chat.id, payment.qr_code_base64, caption, kb); if (photo) return photo; } catch {} return this.send(msg.chat.id, caption, kb);
       }
     } catch (e) {
       this.states.delete(key);

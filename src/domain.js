@@ -10,11 +10,11 @@ const DEFAULTS = {
   channel_id: '', support_username: '', group_id: '', group_link: '', group_name: 'Grupo oficial'
 };
 const LEVELS = [
-  { name: 'Bronze', min: 1, reward_cents: 50 },
-  { name: 'Prata', min: 11, reward_cents: 100 },
-  { name: 'Ouro', min: 31, reward_cents: 150 },
-  { name: 'Diamante', min: 61, reward_cents: 200 },
-  { name: 'Elite', min: 101, reward_cents: 250 }
+  { name: 'Bronze', referral_cap: 10, min: 1, reward_cents: 50 },
+  { name: 'Prata', referral_cap: 25, min: 11, reward_cents: 100 },
+  { name: 'Ouro', referral_cap: 45, min: 31, reward_cents: 150 },
+  { name: 'Diamante', referral_cap: 75, min: 61, reward_cents: 200 },
+  { name: 'Elite', referral_cap: 120, min: 101, reward_cents: 250 }
 ];
 const WITHDRAW_BAND_CENTS = 250;
 const DEFAULT_MISSIONS = [
@@ -192,12 +192,13 @@ class Domain {
   creditReferralIfBudget(referralId) {
     const referral = this.db.prepare('SELECT * FROM referrals WHERE id=?').get(referralId);
     if (!referral || referral.status === 'validated') return { status: referral?.status || 'not_found', referral };
+    if (this.validReferralCount(referral.referrer_id) >= this.referralCap(referral.referrer_id)) { this.db.prepare("UPDATE referrals SET status='pending_budget',invalid_reason='limite de indicações do nível' WHERE id=?").run(referralId); this.checkLevelEligibility(referral.referrer_id); return { status:'pending_level_cap', referral:this.db.prepare('SELECT * FROM referrals WHERE id=?').get(referralId) }; }
     const reward = this.levelRewardCents(referral.referrer_id);
     if (reward <= 0 || this.campaignAvailableCents() < reward) {
       this.db.prepare("UPDATE referrals SET status='pending_budget' WHERE id=?").run(referralId);
       return { status: 'pending_budget', referral: this.db.prepare('SELECT * FROM referrals WHERE id=?').get(referralId) };
     }
-    const retention = this.settingInt('retention_hours');
+    const retention = this.userById(referral.referrer_id)?.level === 'Elite' ? 0 : this.settingInt('retention_hours');
     const availableAt = new Date(Date.now() + retention * 3600e3).toISOString();
     const bucket = retention > 0 ? 'pending' : 'available';
     this.db.prepare("UPDATE referrals SET status='validated',reward_cents=?,validated_at=datetime('now') WHERE id=?").run(reward, referralId);
@@ -435,6 +436,7 @@ class Domain {
     const lvl = LEVELS.find(l => l.name === (user?.level || 'Bronze')) || LEVELS[0];
     return lvl.name === 'Bronze' ? (this.settingInt('reward_cents') || lvl.reward_cents) : lvl.reward_cents;
   }
+  referralCap(userId) { const u=this.userById(userId); return (LEVELS.find(l=>l.name===(u?.level||'Bronze'))||LEVELS[0]).referral_cap; }
   validReferralCount(userId) {
     return this.db.prepare("SELECT COUNT(*) c FROM referrals WHERE referrer_id=? AND status='validated'").get(userId).c;
   }
@@ -443,9 +445,9 @@ class Domain {
     const current = LEVELS.find(l => l.name === (user?.level || 'Bronze')) || LEVELS[0];
     const idx = LEVELS.indexOf(current);
     const next = LEVELS[idx + 1] || null;
-    const valid = this.validReferralCount(userId);
+    const valid = this.validReferralCount(userId) + this.db.prepare("SELECT COUNT(*) c FROM referrals WHERE referrer_id=? AND status='pending_budget' AND invalid_reason='limite de indicações do nível'").get(userId).c;
     const pending = this.db.prepare("SELECT * FROM level_requests WHERE user_id=? AND status IN ('pending','review') ORDER BY id DESC").get(userId) || null;
-    return { current: current.name, reward_cents: this.levelRewardCents(userId), valid_referrals: valid,
+    return { current: current.name, reward_cents: this.levelRewardCents(userId), valid_referrals: valid, referral_cap: current.referral_cap, referrals_remaining: Math.max(0,current.referral_cap-valid),
       next: next ? { name: next.name, min: next.min, reward_cents: next.reward_cents, remaining: Math.max(0, next.min - valid) } : null,
       pending_request: pending, levels: LEVELS, withdrawal_allowance: this.withdrawalAllowance(userId) };
   }
@@ -472,6 +474,7 @@ class Domain {
       if (decision === 'approve') {
         this.db.prepare("UPDATE level_requests SET status='approved',admin_note=?,decided_at=datetime('now') WHERE id=?").run(note, id);
         this.db.prepare('UPDATE users SET level=? WHERE id=?').run(req.to_level, req.user_id);
+        for (const r of this.db.prepare("SELECT id FROM referrals WHERE referrer_id=? AND status='pending_budget' AND invalid_reason='limite de indicações do nível' ORDER BY id").all(req.user_id)) this.creditReferralIfBudget(r.id);
         this.notify(req.user_id, 'level_approved', `Parabéns! Seu nível ${req.to_level} foi aprovado manualmente e liberou mais uma faixa de saque de ${brl(WITHDRAW_BAND_CENTS)}.`);
       } else if (decision === 'reject') {
         if (!note) throw new Error('Rejeitar evolução exige justificativa');
