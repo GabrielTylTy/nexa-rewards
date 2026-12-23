@@ -11,7 +11,7 @@
 <section class="grid" id="stats"></section>
 <nav class="card nav">
 <a href="#config">Configuração</a><a href="#levels">Aprovação de níveis</a><a href="#withdrawalsCard">Saques</a>
-<a href="#usersCard">Usuários</a><a href="#storeCard">Loja</a><a href="#ordersCard">Pedidos</a>
+<a href="#usersCard">Usuários</a><a href="#groupCard">Grupo oficial</a>
 <a href="#missionsCard">Missões/Campanhas</a><a href="#fraudCard">Antifraude</a><a href="#auditCard">Auditoria</a>
 </nav>
 <section class="card" id="config"><h2>Configuração da campanha</h2>
@@ -21,13 +21,15 @@
 <label>Saque mínimo (centavos)<input id="min_withdraw_cents" type="number" min="0"></label>
 <label>Teto por saque (centavos)<input id="max_withdraw_cents" type="number" min="0"></label>
 <label>Teto lançamento promo (centavos)<input id="max_credit_entry_cents" type="number" min="0"></label>
-<label>Cashback %<input id="cashback_percent" type="number" min="0" max="100"></label>
-<label>Orçamento cashback (centavos)<input id="cashback_budget_cents" type="number" min="0"></label>
 <label>Retenção (horas)<input id="retention_hours" type="number" min="0"></label>
+<label>Taxa de saque (bps; 2500 = 25%)<input id="withdraw_fee_bps" type="number" min="0" max="10000"></label>
 <label>Canal oficial<input id="channel_id" placeholder="@SeuCanal"></label>
+<label>Grupo oficial — nome<input id="group_name"></label>
+<label>Grupo oficial — ID numérico<input id="group_id" placeholder="-100..."></label>
+<label>Grupo oficial — link de convite<input id="group_link"></label>
 <label>Suporte<input id="support_username" placeholder="@suporte"></label>
 </div><button id="saveSettings">Salvar e liberar pendências com orçamento</button>
-<p class="note">Depósitos ficam separados e não financiam recompensas. Sem taxa para liberar saque. Níveis: Bronze R$0,50 • Prata R$1,00 • Ouro R$1,50 • Diamante R$2,00 • Elite R$2,50 — evolução sempre manual.</p></section>
+<p class="note">Depósitos ficam separados, são opcionais e não financiam recompensas nem liberam saque/evolução. Taxa de saque de 25% informada antes da solicitação. Faixas: cada nível aprovado libera R$ 2,50 bruto (pago+pendente); saldo não é confiscado. Níveis: Bronze R$0,50 • Prata R$1,00 • Ouro R$1,50 • Diamante R$2,00 • Elite R$2,50 — evolução sempre manual.</p></section>
 
 <section class="card" id="levels"><h2>Aprovação de níveis</h2><div class="tablewrap"><table id="levelRequests"></table></div></section>
 
@@ -41,37 +43,20 @@
 
 <section class="card"><h2>Indicações recentes</h2><div class="tablewrap"><table id="referrals"></table></div></section>
 
-<section class="card" id="storeCard"><h2>Loja — categorias, produtos e cupons</h2>
-<div class="formgrid">
-<label>Nova categoria<input id="cat_name" placeholder="Ex.: Cursos"></label>
-</div><button id="addCategory">Adicionar categoria</button>
-<h3>Produto</h3><div class="formgrid">
-<label>Nome<input id="prod_name"></label>
-<label>Preço (centavos)<input id="prod_price" type="number" min="0"></label>
-<label>Estoque<input id="prod_stock" type="number" min="0" value="0"></label>
-<label>Tipo<select id="prod_kind"><option value="physical">Físico</option><option value="digital">Digital</option></select></label>
-<label>Categoria ID<input id="prod_category" type="number" min="0"></label>
-<label>Descrição<input id="prod_desc"></label>
-<label>Imagem URL<input id="prod_image"></label>
-<label>Conteúdo digital<input id="prod_digital"></label>
-</div><button id="addProduct">Salvar produto</button>
-<div class="tablewrap"><table id="products"></table></div>
-<h3>Cupom</h3><div class="formgrid">
-<label>Código<input id="coupon_code"></label>
-<label>% desconto<input id="coupon_percent" type="number" min="0" max="100" value="0"></label>
-<label>Desconto fixo (centavos)<input id="coupon_cents" type="number" min="0" value="0"></label>
-<label>Máx. usos<input id="coupon_max" type="number" min="0"></label>
-</div><button id="addCoupon">Salvar cupom</button>
-<div class="tablewrap"><table id="coupons"></table></div></section>
 
-<section class="card" id="ordersCard"><h2>Pedidos</h2><div class="tablewrap"><table id="orders"></table></div></section>
+<section class="card" id="groupCard"><h2>Grupo oficial</h2>
+<p class="note">Participação obrigatória só para solicitar saque. O link de convite não substitui o ID numérico; o bot precisa conseguir consultar membros via getChatMember.</p>
+<div id="groupStatus"></div><button id="testGroup">Testar integração do grupo</button>
+<div class="tablewrap"><table id="groupChecks"></table></div></section>
 
 <section class="card" id="missionsCard"><h2>Missões e campanhas</h2>
 <div class="formgrid">
 <label>Título da missão<input id="mission_title"></label>
 <label>Recompensa promo (centavos, máx. R$25)<input id="mission_reward" type="number" min="0" value="0"></label>
 <label>Meta (quantidade)<input id="mission_target" type="number" min="1" value="1"></label>
-<label>Tipo de meta<select id="mission_goal"><option value="referrals">Indicações válidas</option><option value="orders">Pedidos pagos</option><option value="coupons">Cupons usados</option></select></label>
+<label>Nível<select id="mission_level"><option>Bronze</option><option>Prata</option><option>Ouro</option><option>Diamante</option><option>Elite</option></select></label>
+<label>Tipo de meta<select id="mission_goal"><option value="referrals">Indicações válidas</option><option value="deposit">Depósito voluntário confirmado</option><option value="profile">Perfil verificado</option><option value="explore">Áreas do bot acessadas</option><option value="share_link">Link compartilhado/aberto</option><option value="active_days">Dias ativos</option><option value="campaign_manual">Campanha (validação admin)</option></select></label>
+<label>Descrição<input id="mission_desc"></label>
 <label>Período<select id="mission_period"><option value="daily">Diária</option><option value="weekly">Semanal</option><option value="monthly">Mensal</option><option value="special">Especial</option></select></label>
 </div><button id="addMission">Salvar missão</button>
 <div class="tablewrap"><table id="missions"></table></div>
