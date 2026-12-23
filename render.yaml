@@ -37,6 +37,11 @@ services:
         value: test
       - key: MP_PAYOUTS_ENABLED
         value: "false"
+      # Privada Ed25519 do payout (PEM, \n escapado): colar só no painel.
+      - key: MP_PAYOUT_PRIVATE_KEY
+        sync: false
+      - key: MP_PAYOUT_NOTIFICATION_URL
+        sync: false
       # Regras finais da NEXA (valores em centavos). Orçamento 0 = nenhuma
       # recompensa é creditada até o dono reservar orçamento no painel.
       - key: REWARD_CENTS
