@@ -159,7 +159,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     if (state && !text.startsWith('/')) return this.handleState(msg, user, state, text);
     if (text.startsWith('/start') || text === '/menu') {
       await this.send(msg.chat.id, `Olá, ${msg.from.first_name || 'bem-vindo(a)'}! 👋\n<b>NEXA Rewards</b>: convide pessoas e entre no grupo oficial e acompanhe tudo por aqui.\n\n${TERMS}`, { reply_markup: this.menu() });
-      if (created && user.referred_by) await this.checkChannel(msg.chat.id, user);
+      if (user.referred_by) await this.checkGroupForReferral(msg.chat.id, user);
       return;
     }
     if (text === '/suporte') return this.send(msg.chat.id, this.supportText(), { reply_markup: this.menu() });
@@ -267,6 +267,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     if (action === 'check_group') {
       try {
         const ok = await this.isGroupMember(user);
+        if (ok) this.domain.validateChannelMembership(user.id, true);
         return this.send(chatId, ok
           ? '✅ Participação confirmada no grupo oficial. Você já pode solicitar saque quando tiver saldo e limite liberado.'
           : '⚠️ Participação ainda não identificada. Entre no grupo oficial e toque em VERIFICAR PARTICIPAÇÃO novamente. Seu saldo continua registrado.',
