@@ -201,6 +201,17 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
       return this.send(msg.chat.id, `⚠️ ${e.message}\nQualquer informação ou dúvida, só falar com o suporte.`, { reply_markup: this.menu() });
     }
   }
+  async checkGroupForReferral(chatId, user) {
+    try {
+      const ok = await this.isGroupMember(user);
+      if (!ok) return this.send(chatId, '🎁 Você entrou por indicação. Para validar, entre no grupo oficial e toque em VERIFICAR PARTICIPAÇÃO.', { reply_markup: this.groupKeyboard() });
+      const result = this.domain.validateChannelMembership(user.id, true);
+      const messages = { validated:'✅ Grupo confirmado e indicação validada.', pending_budget:'✅ Grupo confirmado. A recompensa aguarda orçamento de campanha reservado pelo administrador.', already_validated:'✅ Sua indicação já estava validada.', no_referral:'✅ Grupo confirmado.', invalid:'⚠️ Indicação não validada pelas regras antifraude.' };
+      return this.send(chatId, messages[result.status] || 'Grupo conferido.', { reply_markup: this.menu() });
+    } catch (e) {
+      return this.send(chatId, '🎁 Você entrou por indicação. Entre no grupo oficial e toque em VERIFICAR PARTICIPAÇÃO para validar.', { reply_markup: this.groupKeyboard() });
+    }
+  }
   async checkChannel(chatId, user) {
     const channel = this.domain.setting('channel_id') || this.env.TELEGRAM_CHANNEL_ID;
     if (!channel) return this.send(chatId, 'O canal oficial ainda não foi configurado pelo administrador. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
