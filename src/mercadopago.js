@@ -23,6 +23,7 @@ class MercadoPagoService {
       return JSON.parse(stdout);
     }
     const res = await this.fetch(this.base + pathname, {
+      signal: AbortSignal.timeout(15000),
       ...options,
       headers: { Authorization: `Bearer ${this.accessToken}`, 'Content-Type': 'application/json', ...(options.headers || {}) }
     });
@@ -82,15 +83,32 @@ async function processMercadoPagoWebhook({ domain, mp, headers, body, query = {}
     signature: headers['x-signature'], requestId: headers['x-request-id'], dataId
   });
   if (!valid) return { status: 'invalid_signature' };
+  // Anti-replay: assinatura velha demais/futura não processa (confirmação é
+  // idempotente, mas replay não pode ficar válido para sempre).
+  const ts = Number(String(headers['x-signature']).match(/ts=([^,]+)/)?.[1]);
+  const tsMs = ts > 1e12 ? ts : ts * 1000;
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 7 * 24 * 3600e3) return { status: 'stale_signature' };
   const eventKey = `mercadopago:payment:${dataId}:${body?.action || type || 'notification'}`;
+  // Payload minimizado: não guarda corpo inteiro do webhook (PII) no banco.
   const inserted = domain.db.prepare(`INSERT OR IGNORE INTO payment_events(provider,event_key,provider_payment_id,payload_json)
-    VALUES('mercadopago',?,?,?)`).run(eventKey, dataId, JSON.stringify(body || {}));
+    VALUES('mercadopago',?,?,?)`).run(eventKey, dataId, JSON.stringify({ type: String(type), action: body?.action || null }));
   // Mesmo se o evento repetir, confirmDeposit é idempotente. Consultamos para não confiar só no payload.
   const payment = await mp.getPayment(dataId);
   let result = { status: payment.status };
   if (payment.status === 'approved') {
     const amount = Math.round(Number(payment.transaction_amount) * 100);
-    result = domain.confirmDepositByProviderPayment(dataId, amount);
+    const meta = { externalReference: payment.external_reference, currency: payment.currency_id, paymentMethodId: payment.payment_method_id };
+    result = domain.confirmDepositByProviderPayment(dataId, amount, meta);
+    if (result.status === 'deposit_not_found') {
+      // Pagamento órfão (processo caiu entre criar no MP e vincular): recupera
+      // pelo external_reference deposit:<id> se valor/referência baterem.
+      const m = String(payment.external_reference || '').match(/^deposit:(\d+)$/);
+      const dep = m && domain.db.prepare('SELECT * FROM deposits WHERE id=?').get(Number(m[1]));
+      if (dep && !dep.provider_payment_id && dep.amount_cents === amount) {
+        domain.attachDepositProvider(dep.id, dataId, null, null, null);
+        result = domain.confirmDepositByProviderPayment(dataId, amount, meta);
+      }
+    }
   }
   domain.db.prepare("UPDATE payment_events SET processed_at=datetime('now') WHERE event_key=?").run(eventKey);
   return { ...result, duplicate_event: inserted.changes === 0, payment_status: payment.status };

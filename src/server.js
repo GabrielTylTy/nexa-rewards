@@ -16,10 +16,13 @@ function createApp(env = process.env) {
   const bot = new TelegramBot({ domain, mp, env });
   domain.notifier = (telegramId, text) => bot.notify(telegramId, text);
   let syncing = false;
-  const syncAllDeposits = async () => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of domain.allPendingDeposits()) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100)); } catch {} } } finally { syncing = false; } };
+  const syncAllDeposits = async () => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of domain.allPendingDeposits()) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } } finally { syncing = false; } };
   setInterval(syncAllDeposits, 5000).unref?.();
   const secret = env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'); // sem segredo fixo conhecido: sessão só vale neste processo
+  if (env.SESSION_SECRET && env.SESSION_SECRET.length < 32) console.warn('[segurança] SESSION_SECRET curto (<32 caracteres); gere um segredo longo');
   const adminPassword = env.ADMIN_PASSWORD || '';
+  if (adminPassword && adminPassword.length < 12) console.warn('[segurança] ADMIN_PASSWORD curta (<12 caracteres); troque por uma senha longa e única');
+  const revokedSessions = new Set(); // jti revogados no logout (sessão não vale após sair)
 
   const sign = payload => {
     const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
@@ -33,55 +36,84 @@ function createApp(env = process.env) {
     if (!body || !sig) return false;
     const expected = crypto.createHmac('sha256', secret).update(body).digest('base64url');
     if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return false;
-    try { return JSON.parse(Buffer.from(body, 'base64url').toString()).exp > Date.now(); } catch { return false; }
+    try { const p = JSON.parse(Buffer.from(body, 'base64url').toString());
+      return p.role === 'admin' && typeof p.exp === 'number' && p.exp > Date.now() && p.exp <= Date.now() + 13 * 3600e3 && !revokedSessions.has(p.jti);
+    } catch { return false; }
   };
+  const SEC_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" };
   const json = (res, status, data, headers = {}) => {
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...headers }); res.end(JSON.stringify(data));
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS, ...headers }); res.end(JSON.stringify(data));
   };
-  const readBody = req => new Promise((resolve, reject) => {
+  const readBody = (req, limit = 262144) => new Promise((resolve, reject) => {
     let raw = ''; let done = false;
-    req.on('data', c => { raw += c; if (raw.length > 1e6 && !done) { done = true; reject(new Error('Corpo da requisição muito grande')); req.destroy(); } });
-    req.on('end', () => { if (done) return; done = true; try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(new Error('JSON inválido')); } });
+    req.on('data', c => { raw += c; if (raw.length > limit && !done) { done = true; reject(new Error('Corpo da requisição muito grande')); req.destroy(); } });
+    req.on('end', () => { if (done) return; done = true; try { const v = raw ? JSON.parse(raw) : {};
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return reject(new Error('JSON inválido')); resolve(v); } catch { reject(new Error('JSON inválido')); } });
     req.on('error', e => { if (!done) { done = true; reject(e); } });
   });
   const loginAttempts = new Map(); // ip -> {fails, blockedUntil}
+  const webhookHits = new Map(); // ip -> {count, resetAt}
+  const clientIp = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',').pop().trim();
   const secureCookie = req => String(req.headers['x-forwarded-proto'] || '').includes('https') ? '; Secure' : '';
 
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/health') {
+        // Health público mínimo: sem orçamento/saldos nem detalhes internos.
         return json(res, 200, { ok: true, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
-          payouts_enabled: mp.payoutsEnabled, payouts_limitation: mp.payoutsEnabled ? 'contrato precisa validação' : 'Payouts não habilitados; saque aprovado aguarda pagamento manual', campaign_available_cents: domain.campaignAvailableCents() });
+          payouts_enabled: mp.payoutsEnabled });
       }
       if (req.method === 'GET' && url.pathname === '/terms') return json(res, 200, { terms: TERMS });
       if (req.method === 'POST' && url.pathname === '/webhooks/mercadopago') {
-        const body = await readBody(req);
+        const ip = clientIp(req), now = Date.now();
+        const hit = webhookHits.get(ip);
+        if (!hit || hit.resetAt < now) { if (webhookHits.size > 5000) webhookHits.clear(); webhookHits.set(ip, { count: 1, resetAt: now + 60e3 }); }
+        else if (++hit.count > 120) return json(res, 429, { error: 'Muitas requisições' });
+        const body = await readBody(req, 65536);
         const result = await processMercadoPagoWebhook({ domain, mp, headers: req.headers, body,
           query: Object.fromEntries(url.searchParams) });
         return json(res, result.status === 'invalid_signature' ? 401 : 200, result);
       }
       if (req.method === 'POST' && url.pathname === '/api/admin/login') {
-        const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+        const ip = clientIp(req); // último IP da cadeia (o proxy acrescenta o real; o primeiro é forjável)
         const att = loginAttempts.get(ip) || { fails: 0, blockedUntil: 0 };
         if (att.blockedUntil > Date.now()) return json(res, 429, { error: 'Muitas tentativas; aguarde alguns minutos' });
-        const { password } = await readBody(req);
-        const given = Buffer.from(String(password || '')), expected = Buffer.from(adminPassword);
-        const ok = Boolean(adminPassword) && given.length === expected.length && crypto.timingSafeEqual(given, expected);
+        const { password } = await readBody(req, 16384);
+        const digest = v => crypto.createHash('sha256').update(String(v)).digest();
+        const ok = Boolean(adminPassword) && crypto.timingSafeEqual(digest(password || ''), digest(adminPassword));
         if (!ok) {
           att.fails += 1;
           if (att.fails >= 10) { att.blockedUntil = Date.now() + 15 * 60e3; att.fails = 0; }
+          if (loginAttempts.size > 5000) for (const [k, v] of loginAttempts) if (v.blockedUntil < Date.now() && !v.fails) loginAttempts.delete(k);
           loginAttempts.set(ip, att);
+          await new Promise(r => setTimeout(r, 300)); // atrasa força bruta sem travar o admin legítimo
           return json(res, 401, { error: 'Senha inválida ou ADMIN_PASSWORD não configurada' });
         }
         loginAttempts.delete(ip);
-        const token = sign({ role: 'admin', exp: Date.now() + 12 * 3600e3 });
+        const token = sign({ role: 'admin', jti: crypto.randomBytes(16).toString('hex'), exp: Date.now() + 12 * 3600e3 });
         return json(res, 200, { ok: true }, { 'Set-Cookie': `admin_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200${secureCookie(req)}` });
       }
       if (url.pathname.startsWith('/api/admin/')) {
+        // Anti-CSRF: POST exige JSON (form cross-site não consegue sem preflight)
+        // e Origin/Sec-Fetch-Site, quando presentes, têm de ser da mesma origem.
+        if (req.method === 'POST') {
+          if (!String(req.headers['content-type'] || '').includes('application/json'))
+            return json(res, 415, { error: 'Content-Type deve ser application/json' });
+          const origin = req.headers.origin;
+          if (origin) { try { if (new URL(origin).host !== req.headers.host) return json(res, 403, { error: 'Origem não permitida' }); }
+            catch { return json(res, 403, { error: 'Origem não permitida' }); } }
+          if (req.headers['sec-fetch-site'] === 'cross-site') return json(res, 403, { error: 'Origem não permitida' });
+        }
         if (!verifySession(req)) return json(res, 401, { error: 'Não autorizado' });
-        if (req.method === 'POST' && url.pathname === '/api/admin/logout')
-          return json(res, 200, { ok: true }, { 'Set-Cookie': 'admin_session=; HttpOnly; Path=/; Max-Age=0' });
+        if (req.method === 'POST' && url.pathname === '/api/admin/logout') {
+          try { const c = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith('admin_session='));
+            const p = JSON.parse(Buffer.from(c.slice('admin_session='.length).split('.')[0], 'base64url').toString());
+            if (p.jti) { if (revokedSessions.size > 10000) revokedSessions.clear(); revokedSessions.add(p.jti); } } catch {}
+          return json(res, 200, { ok: true }, { 'Set-Cookie': `admin_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureCookie(req)}` });
+        }
         if (req.method === 'GET' && url.pathname === '/api/admin/dashboard') return json(res, 200, domain.dashboard());
         if (req.method === 'GET' && url.pathname === '/api/admin/users') return json(res, 200, domain.adminUsers(url.searchParams.get('q') || ''));
         if (req.method === 'GET' && url.pathname === '/api/admin/withdrawals') return json(res, 200, domain.adminWithdrawals());
@@ -96,11 +128,11 @@ function createApp(env = process.env) {
           return json(res, 200, w);
         }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/referral$/);
-        if (req.method === 'POST' && m) return json(res, 200, domain.adminAddReferral(Number(m[1])));
+        if (req.method === 'POST' && m) return json(res, 200, domain.adminAddReferral(Number(m[1]), req.headers['idempotency-key']));
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/receita-check$/);
         if (req.method === 'POST' && m) { const b = await readBody(req); return json(res, 200, domain.setReceitaCheck(Number(m[1]), b.status, b.note || '')); }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/balance$/);
-        if (req.method === 'POST' && m) { const b = await readBody(req); return json(res, 200, domain.adjustBalance(Number(m[1]), b.amount_cents)); }
+        if (req.method === 'POST' && m) { const b = await readBody(req); return json(res, 200, domain.adjustBalance(Number(m[1]), b.amount_cents, req.headers['idempotency-key'])); }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/status$/);
         if (req.method === 'POST' && m) {
           const { status, note } = await readBody(req);
@@ -141,6 +173,12 @@ function createApp(env = process.env) {
             return json(res, 400, { error: `Saque em status ${w.status} não pode ser aprovado/pago` });
           domain.assertReceitaChecked(w.user_id); // pendente/divergente: não aprova nem inicia payout
           if (w.status === 'pending_manual' || w.status === 'in_analysis') w = domain.decideWithdrawal(w.id, 'approve', note || '');
+          // Reivindica o saque atomicamente: clique duplo/requisição paralela
+          // não inicia payout duas vezes (só quem muda o status prossegue).
+          const claim = domain.db.prepare(`UPDATE withdrawals SET status='payment_processing',decided_at=datetime('now') WHERE id=?
+            AND (status IN ('approved_pending_payout','payment_failed')
+              OR (status='payment_processing' AND (decided_at IS NULL OR decided_at<datetime('now','-2 minutes'))))`).run(w.id);
+          if (!claim.changes) return json(res, 409, { error: 'Saque já está sendo processado' });
           try {
             const payout = await mp.createPayout(w);
             // Só marca pago com confirmação efetiva do provedor.
@@ -148,11 +186,12 @@ function createApp(env = process.env) {
               w = domain.decideWithdrawal(w.id, 'mark_paid', String(payout.id || 'payout'));
               return json(res, 200, { withdrawal: w, payout });
             }
-            domain.db.prepare("UPDATE withdrawals SET status='payment_processing' WHERE id=?").run(w.id);
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,provider_payout_id,status,detail) VALUES(?,?,?,?)')
               .run(w.id, payout?.id ? String(payout.id) : null, String(payout?.status || 'processing'), 'Aguardando confirmação do provedor');
             return json(res, 200, { withdrawal: domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(w.id), payout });
           } catch (e) {
+            domain.db.prepare("UPDATE withdrawals SET status='approved_pending_payout' WHERE id=? AND status='payment_processing'").run(w.id);
+            w = domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(w.id);
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,status,detail) VALUES(?,?,?)')
               .run(w.id, 'awaiting_manual_or_payouts', e.message);
             domain.audit('withdrawal.approve_pay_blocked', 'withdrawal', w.id, e.message);
@@ -166,14 +205,17 @@ function createApp(env = process.env) {
       if (req.method === 'GET' && files[url.pathname]) {
         const file = path.join(__dirname, '..', 'public', files[url.pathname]);
         const type = file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'text/html';
-        res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8` }); return res.end(fs.readFileSync(file));
+        res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Cache-Control': 'no-store', ...SEC_HEADERS }); return res.end(fs.readFileSync(file));
       }
       return json(res, 404, { error: 'Não encontrado' });
     } catch (e) {
       console.error(e);
-      return json(res, 400, { error: e.message });
+      // Não vaza stack/caminho/segredo: só a mensagem de domínio, truncada.
+      const msg = String(e.message || 'Erro interno').replace(/(postgres(?:ql)?:\/\/)[^\s]+/gi, '$1[oculto]').slice(0, 300);
+      return json(res, 400, { error: msg });
     }
   });
+  server.headersTimeout = 15000; server.requestTimeout = 60000; server.keepAliveTimeout = 5000;
   return { server, db, domain, mp, bot };
 }
 

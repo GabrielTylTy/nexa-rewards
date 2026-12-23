@@ -27,6 +27,7 @@ function migrate(db) {
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_users_cpf_hash ON users(cpf_hash);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_users_cpf_hash_unique ON users(cpf_hash) WHERE cpf_hash IS NOT NULL;
   CREATE INDEX IF NOT EXISTS idx_users_pix_key ON users(pix_key);
   CREATE TABLE IF NOT EXISTS wallets (
     user_id INTEGER PRIMARY KEY REFERENCES users(id),
@@ -282,6 +283,10 @@ function tx(db, fn) {
   // BEGIN dentro de BEGIN (erro no SQLite e no Postgres).
   if ((txDepth.get(db) || 0) > 0) return fn();
   db.exec('BEGIN IMMEDIATE');
+  // Postgres: serializa transações financeiras entre instâncias (check-then-
+  // update de saldo/saque/recompensa não corre em paralelo). SQLite já
+  // serializa com BEGIN IMMEDIATE.
+  if (db.kind === 'postgres') db.exec('SELECT pg_advisory_xact_lock(727272)');
   txDepth.set(db, 1);
   try { const r = fn(); db.exec('COMMIT'); return r; }
   catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }

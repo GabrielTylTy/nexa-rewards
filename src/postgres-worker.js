@@ -43,7 +43,9 @@ async function connectPg() {
   const isLocal = /@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(url);
   const c = new Client({
     connectionString: url,
-    ssl: isLocal || /sslmode=disable/i.test(url) ? false : { rejectUnauthorized: false },
+    // Verifica o certificado do servidor (Neon tem cert válido): sem isso,
+    // MITM na conexão com o banco seria aceito silenciosamente.
+    ssl: isLocal || /sslmode=disable/i.test(url) ? false : { rejectUnauthorized: true },
     connectionTimeoutMillis: 30000,
     keepAlive: true
   });

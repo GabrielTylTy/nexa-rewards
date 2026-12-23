@@ -42,6 +42,8 @@ const DEFAULT_MISSIONS = [
 const brl = cents => (Number(cents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const nowIso = () => new Date().toISOString();
 const hash = v => crypto.createHash('sha256').update(String(v)).digest('hex');
+const escHtml = v => String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const clampLimit = (n, dflt = 30) => Math.min(100, Math.max(1, Math.trunc(Number(n)) || dflt));
 
 function validateCpf(input) {
   const cpf = String(input || '').replace(/\D/g, '');
@@ -67,7 +69,7 @@ function detectPixKey(input) {
 
 class Domain {
   constructor(db, env = process.env) {
-    this.db = db;
+    this.db = db; this.env = env;
     for (const [k, v] of Object.entries(DEFAULTS)) this.setSettingIfAbsent(k, env[k.toUpperCase()] ?? v);
     if (env.TELEGRAM_CHANNEL_ID) this.setSettingIfAbsent('channel_id', env.TELEGRAM_CHANNEL_ID);
     if (env.SUPPORT_USERNAME) this.setSettingIfAbsent('support_username', env.SUPPORT_USERNAME);
@@ -98,6 +100,9 @@ class Domain {
         throw new Error('Recompensa por indicação acima do teto de lançamento individual');
       if (this.settingInt('retention_hours') > 8760) throw new Error('Retenção inválida (máx. 8760h)');
       if (this.settingInt('initial_withdrawal_referrals') > 1000) throw new Error('Indicações iniciais inválidas');
+      for (const k of ['channel_id','group_id']) { const v = this.setting(k);
+        if (v && !/^(-\d{5,20}|@?[A-Za-z0-9_]{5,32})$/.test(v)) throw new Error(`${k} inválido`); }
+      if (this.setting('group_name').length > 80) throw new Error('Nome do grupo muito longo');
       const gl = this.setting('group_link');
       if (gl && !/^https:\/\/t\.me\//.test(gl)) throw new Error('Link do grupo inválido: use https://t.me/...');
       const su = this.setting('support_username');
@@ -143,6 +148,14 @@ class Domain {
   }
 
   registerUser({ telegramId, username = null, firstName = null, lastName = null, languageCode = null, photoUrl = null, referralCode = null, origin = null }) {
+    if (!/^(\d{1,20}|admin-ref-[A-Za-z0-9-]{1,60})$/.test(String(telegramId))) throw new Error('telegram_id inválido');
+    username = username ? String(username).slice(0, 64) : null;
+    firstName = firstName ? String(firstName).slice(0, 80) : null;
+    lastName = lastName ? String(lastName).slice(0, 80) : null;
+    languageCode = languageCode ? String(languageCode).slice(0, 16) : null;
+    photoUrl = photoUrl && /^https:\/\//.test(String(photoUrl)) ? String(photoUrl).slice(0, 500) : null;
+    referralCode = referralCode ? String(referralCode).slice(0, 64) : null;
+    origin = origin ? String(origin).slice(0, 40) : null;
     return tx(this.db, () => {
       let user = this.userByTelegram(telegramId);
       if (user) {
@@ -287,12 +300,17 @@ class Domain {
     if (!validateCpf(cpf)) throw new Error('CPF inválido');
     const digitsOnly = String(cpf).replace(/\D/g, '');
     if (String(pixKey).replace(/\D/g, '') !== digitsOnly) throw new Error('Saque exclusivo para a chave Pix CPF cadastrada no bot. Outra chave ou outro CPF será recusado.');
+    // CPF com HMAC (segredo do ambiente): hash puro de CPF é reversível por
+    // força bruta se o banco vazar. Legado (sha256 puro) continua detectado
+    // na checagem de duplicidade.
+    const cpfSecret = this.env.CPF_HASH_SECRET || this.env.SESSION_SECRET || '';
+    const cpfHash = cpfSecret ? crypto.createHmac('sha256', cpfSecret).update(digitsOnly).digest('hex') : hash(digitsOnly);
     return tx(this.db, () => {
-      const dupCpf = this.db.prepare('SELECT id FROM users WHERE cpf_hash=? AND id<>?').get(hash(digitsOnly), userId);
+      const dupCpf = this.db.prepare('SELECT id FROM users WHERE cpf_hash IN (?,?) AND id<>?').get(cpfHash, hash(digitsOnly), userId);
       if (dupCpf) { this.alert(userId, 'duplicate_cpf', 'high', 'CPF já usado em outra conta'); this.bumpRisk(userId, 40); throw new Error('CPF já cadastrado em outra conta. Fale com o suporte.'); }
       this.db.prepare(`UPDATE users SET cpf_hash=?,cpf_last4=?,pix_key=?,pix_key_type='cpf',verified_at=datetime('now'),
         identity_full_name=?,identity_birth_date=?,receita_check_status='pendente',receita_checked_at=NULL,receita_check_note=NULL WHERE id=?`)
-        .run(hash(digitsOnly), digitsOnly.slice(-4), digitsOnly, fullName, birthDate, userId);
+        .run(cpfHash, digitsOnly.slice(-4), digitsOnly, fullName, birthDate, userId);
       return { verified: true, cpf_last4: digitsOnly.slice(-4), pix_key_type: 'cpf', identity_full_name: fullName,
         identity_birth_date: birthDate, receita_check_status: 'pendente', warnings: [] };
     });
@@ -431,10 +449,15 @@ class Domain {
   failDeposit(id) { this.db.prepare("UPDATE deposits SET status='provider_error' WHERE id=? AND status<>'paid'").run(id); }
   hasRecentPaidDeposit(userId) { return Boolean(this.db.prepare("SELECT id FROM deposits WHERE user_id=? AND status='paid' AND paid_at>=datetime('now','-1 day')").get(userId)); }
   hasPendingDeposit(userId) { return Boolean(this.db.prepare("SELECT id FROM deposits WHERE user_id=? AND status='pending' AND provider_payment_id IS NOT NULL").get(userId)); }
-  confirmDepositByProviderPayment(providerPaymentId, paidAmountCents) {
+  confirmDepositByProviderPayment(providerPaymentId, paidAmountCents, meta = {}) {
     return tx(this.db, () => {
       const d = this.db.prepare('SELECT * FROM deposits WHERE provider_payment_id=?').get(String(providerPaymentId));
       if (!d) return { status: 'deposit_not_found' };
+      // Não confia só no id: referência/moeda/método têm de bater com o depósito.
+      if (meta.externalReference && String(meta.externalReference) !== `deposit:${d.id}`) {
+        this.alert(d.user_id, 'deposit_reference_mismatch', 'high', `Deposit ${d.id}`); return { status: 'reference_mismatch', deposit: d }; }
+      if (meta.currency && String(meta.currency).toUpperCase() !== 'BRL') return { status: 'currency_mismatch', deposit: d };
+      if (meta.paymentMethodId && String(meta.paymentMethodId) !== 'pix') return { status: 'method_mismatch', deposit: d };
       if (d.status === 'paid') return { status: 'already_paid', deposit: d };
       if (Number(paidAmountCents) !== d.amount_cents) {
         if (d.status !== 'amount_mismatch') { this.db.prepare("UPDATE deposits SET status='amount_mismatch' WHERE id=?").run(d.id); this.alert(d.user_id, 'deposit_amount_mismatch', 'high', `Deposit ${d.id}`); }
@@ -461,10 +484,10 @@ class Domain {
   }
   referralHistory(userId, limit = 20) {
     return this.db.prepare(`SELECT r.*,u.username referred_username,u.first_name referred_first_name,u.created_at referred_created_at
-      FROM referrals r JOIN users u ON u.id=r.referred_id WHERE r.referrer_id=? ORDER BY r.id DESC LIMIT ?`).all(userId, limit);
+      FROM referrals r JOIN users u ON u.id=r.referred_id WHERE r.referrer_id=? ORDER BY r.id DESC LIMIT ?`).all(userId, clampLimit(limit, 20));
   }
   history(userId, limit = 30) {
-    return this.db.prepare('SELECT * FROM wallet_transactions WHERE user_id=? ORDER BY id DESC LIMIT ?').all(userId, limit);
+    return this.db.prepare('SELECT * FROM wallet_transactions WHERE user_id=? ORDER BY id DESC LIMIT ?').all(userId, clampLimit(limit));
   }
   ranking(period = 'all', limit = 10) {
     const where = { day: "AND r.validated_at>=datetime('now','-1 day')", week: "AND r.validated_at>=datetime('now','-7 days')",
@@ -472,7 +495,7 @@ class Domain {
     return this.db.prepare(`SELECT u.id,u.username,u.first_name,u.level,COUNT(r.id) valid_referrals,
       COALESCE(SUM(r.reward_cents),0) rewards_cents FROM users u
       LEFT JOIN referrals r ON r.referrer_id=u.id AND r.status='validated' ${where}
-      WHERE u.telegram_id NOT LIKE 'admin-ref-%' GROUP BY u.id ORDER BY valid_referrals DESC,rewards_cents DESC LIMIT ?`).all(limit);
+      WHERE u.telegram_id NOT LIKE 'admin-ref-%' GROUP BY u.id ORDER BY valid_referrals DESC,rewards_cents DESC LIMIT ?`).all(clampLimit(limit, 10));
   }
   dashboard() {
     const one = sql => this.db.prepare(sql).get();
@@ -501,27 +524,36 @@ class Domain {
       settings: this.settings()
     };
   }
-  adjustBalance(userId, amountCents) {
+  adjustBalance(userId, amountCents, idempotencyKey = null) {
     const amt = Math.trunc(Number(amountCents));
     if (!amt || !Number.isFinite(amt)) throw new Error('Valor inválido');
+    if (Math.abs(amt) > 100000) throw new Error('Ajuste manual limitado a R$ 1.000,00 por operação');
     if (!this.userById(userId)) throw new Error('Usuário não encontrado');
+    const idem = idempotencyKey ? `admin-idem:${userId}:${String(idempotencyKey).slice(0, 80)}` : null;
     return tx(this.db, () => {
+      if (idem && this.db.prepare('SELECT id FROM wallet_transactions WHERE idempotency_key=?').get(idem)) return this.wallet(userId);
       const w = this.wallet(userId);
       if (!w) throw new Error('Usuário não encontrado');
       if (w.available_cents + amt < 0) throw new Error('Saldo insuficiente');
       this.db.prepare('UPDATE wallets SET available_cents=available_cents+? WHERE user_id=?').run(amt, userId);
-      this.ledger(userId, 'admin_adjustment', 'available', amt, 'admin', null, `admin:${userId}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`, 'Ajuste manual do admin');
+      this.ledger(userId, 'admin_adjustment', 'available', amt, 'admin', null, idem || `admin:${userId}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`, 'Ajuste manual do admin');
       this.audit('admin.balance_adjust', 'user', userId, String(amt));
       this.notify(userId, 'balance_adjusted', `Saldo atualizado pelo admin: ${brl(this.wallet(userId).available_cents)} disponível.`);
       return this.wallet(userId);
     });
   }
-  adminAddReferral(userId) {
+  adminAddReferral(userId, idempotencyKey = null) {
     const user = this.userById(userId);
     if (!user) throw new Error('Usuário não encontrado');
     if (user.status !== 'active') throw new Error('Conta não está ativa');
     return tx(this.db, () => {
-      const ghost = this.registerUser({ telegramId: `admin-ref-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`, firstName: 'Indicação admin', origin: 'admin_referral' }).user;
+      const ghostId = idempotencyKey
+        ? `admin-ref-${crypto.createHash('sha256').update(`${userId}:${String(idempotencyKey).slice(0, 80)}`).digest('hex').slice(0, 24)}`
+        : `admin-ref-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const existingGhost = this.userByTelegram(ghostId);
+      if (existingGhost) { const prev = this.db.prepare('SELECT * FROM referrals WHERE referred_id=?').get(existingGhost.id);
+        if (prev) return { status: prev.status, referral: prev, duplicate: true }; }
+      const ghost = this.registerUser({ telegramId: ghostId, firstName: 'Indicação admin', origin: 'admin_referral' }).user;
       const r = this.db.prepare("INSERT INTO referrals(referrer_id,referred_id,status,channel_joined_at) VALUES(?,?,'pending_channel',datetime('now'))").run(userId, ghost.id);
       const res = this.creditReferralIfBudget(Number(r.lastInsertRowid));
       this.audit('admin.referral_added', 'user', userId, res.status);
@@ -529,11 +561,11 @@ class Domain {
     });
   }
   adminUsers(q = '') {
-    const like = `%${String(q).replace(/[\\%_]/g, c => '\\' + c)}%`;
-    return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,u.identity_full_name,u.identity_birth_date,u.receita_check_status,u.receita_checked_at,u.receita_check_note,
+    const like = `%${String(q).replace(/[!%_]/g, c => '!' + c)}%`;
+    return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,u.identity_full_name,u.identity_birth_date,u.receita_check_status,u.receita_checked_at,u.receita_check_note,
       w.available_cents,w.pending_cents,w.blocked_cents,w.promo_cents,w.deposit_cents,w.total_deposits_cents,w.total_rewards_cents,w.total_withdrawn_cents
       FROM users u JOIN wallets w ON w.user_id=u.id
-      WHERE u.telegram_id NOT LIKE 'admin-ref-%' AND (u.username LIKE ? OR u.first_name LIKE ? OR u.telegram_id LIKE ? OR u.cpf_last4 LIKE ? OR u.identity_full_name LIKE ?)
+      WHERE u.telegram_id NOT LIKE 'admin-ref-%' AND (u.username LIKE ? ESCAPE '!' OR u.first_name LIKE ? ESCAPE '!' OR u.telegram_id LIKE ? ESCAPE '!' OR u.cpf_last4 LIKE ? ESCAPE '!' OR u.identity_full_name LIKE ? ESCAPE '!')
       ORDER BY u.id DESC LIMIT 200`).all(like, like, like, like, like);
   }
   adminWithdrawals() {
@@ -607,7 +639,7 @@ class Domain {
       } else if (decision === 'reject') {
         if (!note) throw new Error('Rejeitar evolução exige justificativa');
         this.db.prepare("UPDATE level_requests SET status='rejected',admin_note=?,decided_at=datetime('now') WHERE id=?").run(note, id);
-        this.notify(req.user_id, 'level_rejected', `Sua evolução para ${req.to_level} não foi aprovada: ${note}`);
+        this.notify(req.user_id, 'level_rejected', `Sua evolução para ${req.to_level} não foi aprovada: ${escHtml(String(note).slice(0, 300))}`);
       } else if (decision === 'review') {
         this.db.prepare("UPDATE level_requests SET status='review',admin_note=? WHERE id=?").run(note, id);
       } else throw new Error('Decisão inválida');
@@ -634,7 +666,7 @@ class Domain {
       if (type !== 'promo') throw new Error('Tipo de crédito promocional inválido'); const bucket = 'promo';
       this.db.prepare(`UPDATE wallets SET ${bucket}_cents=${bucket}_cents+?, total_promo_cents=total_promo_cents+? WHERE user_id=?`).run(amount, amount, userId);
       this.ledger(userId, type, bucket, amount, 'promo', null, key, description);
-      this.notify(userId, type, `${description}: ${brl(amount)} em saldo promocional (não sacável).`);
+      this.notify(userId, type, `${escHtml(String(description).slice(0, 200))}: ${brl(amount)} em saldo promocional (não sacável).`);
       return { status: 'credited', amount_cents: amount, bucket };
     });
   }
@@ -694,7 +726,10 @@ class Domain {
     return this.db.prepare('SELECT COUNT(*) c FROM missions WHERE seed_key IS NOT NULL').get().c;
   }
   upsertMission(m) {
-    if (!m.title) throw new Error('Título da missão obrigatório');
+    if (!m.title || String(m.title).length > 120) throw new Error('Título da missão obrigatório (máx. 120 caracteres)');
+    if (m.description && String(m.description).length > 500) throw new Error('Descrição da missão muito longa');
+    if (m.image_url && !/^https:\/\/[^\s]+$/.test(String(m.image_url))) throw new Error('URL de imagem inválida (https)');
+    if (m.period && !['daily','weekly','monthly','special'].includes(m.period)) throw new Error('Período da missão inválido');
     const reward = Number(m.reward_cents) || 0;
     if (!Number.isInteger(reward) || reward < 0) throw new Error('Recompensa da missão inválida');
     if (m.goal_target !== undefined && (!Number.isInteger(Number(m.goal_target)) || Number(m.goal_target) < 1)) throw new Error('Meta da missão inválida');
@@ -758,7 +793,7 @@ class Domain {
       if (m.reward_cents > 0) {
         if (m.goal_type === 'group') { this.db.prepare('UPDATE wallets SET available_cents=available_cents+?,total_rewards_cents=total_rewards_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'available', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão concluída: ${m.title}`); } else { this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão concluída: ${m.title} (saldo promocional)`); }
       }
-      this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}${m.reward_cents ? ` • ${brl(m.reward_cents)} ${m.goal_type === 'group' ? 'disponível' : 'promocional'}` : ''}.`);
+      this.notify(userId, 'mission_completed', `Missão concluída: ${escHtml(m.title)}${m.reward_cents ? ` • ${brl(m.reward_cents)} ${m.goal_type === 'group' ? 'disponível' : 'promocional'}` : ''}.`);
       return { status: 'completed', mission: m };
     });
   }
@@ -779,13 +814,14 @@ class Domain {
         else { this.db.prepare('UPDATE wallets SET promo_cents=promo_cents+?,total_promo_cents=total_promo_cents+? WHERE user_id=?').run(m.reward_cents, m.reward_cents, userId); this.ledger(userId, 'mission_reward', 'promo', m.reward_cents, 'mission', missionId, `mission:${missionId}:${userId}`, `Missão validada pelo administrador: ${m.title}`); }
       }
       this.audit('mission.manual_complete', 'mission', missionId, `user=${userId} ${note}`);
-      if (info.changes) this.notify(userId, 'mission_completed', `Missão concluída: ${m.title}.`);
+      if (info.changes) this.notify(userId, 'mission_completed', `Missão concluída: ${escHtml(m.title)}.`);
       return { status: info.changes ? 'completed' : 'already_completed', mission: m };
     });
   }
   upsertCampaign(c) {
-    if (!c.title) throw new Error('Título da campanha obrigatório');
-    if (c.budget_cents !== undefined && (!Number.isInteger(Number(c.budget_cents)) || Number(c.budget_cents) < 0)) throw new Error('Orçamento da campanha inválido');
+    if (!c.title || String(c.title).length > 120) throw new Error('Título da campanha obrigatório (máx. 120 caracteres)');
+    if (c.description && String(c.description).length > 500) throw new Error('Descrição da campanha muito longa');
+    if (c.budget_cents !== undefined && (!Number.isInteger(Number(c.budget_cents)) || Number(c.budget_cents) < 0 || Number(c.budget_cents) > 10000000)) throw new Error('Orçamento da campanha inválido');
     const vals = [c.title, c.description || null, c.kind || 'promo', Number(c.budget_cents) || 0,
       c.starts_at || null, c.ends_at || null, c.active === 0 || c.active === false ? 0 : 1];
     let id = c.id;

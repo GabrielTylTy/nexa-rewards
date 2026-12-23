@@ -18,7 +18,7 @@ class TelegramBot {
     this.token = env.TELEGRAM_BOT_TOKEN || '';
     this.surrogateHelper = env.TELEGRAM_SURROGATE_HELPER || '';
     this.username = (env.TELEGRAM_BOT_USERNAME || 'SeuBot').replace(/^@/, '');
-    this.offset = 0; this.running = false; this.states = new Map();
+    this.offset = 0; this.running = false; this.states = new Map(); this.cooldowns = new Map();
   }
   get configured() { return Boolean(this.token || this.surrogateHelper); }
   async api(method, payload = {}) {
@@ -32,7 +32,8 @@ class TelegramBot {
       return data.result;
     }
     const res = await this.fetch(`https://api.telegram.org/bot${this.token}/${method}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(35000)
     });
     const data = await res.json().catch(() => ({}));
     if (!data.ok) throw new Error(data.description || `Telegram HTTP ${res.status}`);
@@ -60,7 +61,7 @@ class TelegramBot {
     form.append('photo', new Blob([Buffer.from(base64, 'base64')], { type: 'image/png' }), 'pix.png');
     form.append('caption', caption); form.append('parse_mode', 'HTML');
     if (extra.reply_markup) form.append('reply_markup', JSON.stringify(extra.reply_markup));
-    const res = await this.fetch(`https://api.telegram.org/bot${this.token}/sendPhoto`, { method: 'POST', body: form });
+    const res = await this.fetch(`https://api.telegram.org/bot${this.token}/sendPhoto`, { method: 'POST', body: form, signal: AbortSignal.timeout(30000) });
     const data = await res.json().catch(() => ({}));
     if (!data.ok) throw new Error(data.description || `Telegram HTTP ${res.status}`);
     return data.result;
@@ -86,7 +87,20 @@ Conta verificada: ${u.verified_at ? 'sim' : 'não'}${u.verified_at ? `\nConferê
 Grupo oficial: ${u.group_member_status || 'ainda não verificado'}
 Cadastro: ${u.created_at}`;
   }
-  async syncDeposits(userId) { if (!this.mp?.configured) return; for (const d of this.domain.pendingDeposits(userId)) { try { const pay = await this.mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') this.domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100)); } catch {} } }
+  async syncDeposits(userId) { if (!this.mp?.configured) return; for (const d of this.domain.pendingDeposits(userId)) { try { const pay = await this.mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') this.domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } }
+  // Anti-spam: ações caras (API Telegram/MP, escrita no banco) têm cooldown
+  // por usuário; mapas com TTL não crescem sem limite.
+  throttled(userId, action, ms) {
+    const now = Date.now(), key = `${userId}:${action}`;
+    if (this.cooldowns.size > 5000) for (const [k, v] of this.cooldowns) if (v < now) this.cooldowns.delete(k);
+    if ((this.cooldowns.get(key) || 0) > now) return true;
+    this.cooldowns.set(key, now + ms); return false;
+  }
+  setState(key, state) {
+    if (this.states.size > 5000) { const now = Date.now();
+      for (const [k, v] of this.states) if (!v.expiresAt || v.expiresAt < now) this.states.delete(k); }
+    this.states.set(key, { ...state, expiresAt: Date.now() + 15 * 60e3 });
+  }
   walletText(userId) {
     const p = this.domain.profile(userId), w = p.wallet, a = p.withdrawal_allowance;
     return `💼 <b>Minha carteira</b>
@@ -152,6 +166,9 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
   }
   captureGroup(chat) {
     if (!chat?.id) return;
+    // Captura automática é sequestrável (qualquer um adiciona o bot/encaminha
+    // mensagem de outro grupo): só com opt-in explícito do dono no ambiente.
+    if (String(this.env.ALLOW_GROUP_CAPTURE || '') !== 'true') return;
     if (this.domain.setting('group_id') || this.env.TELEGRAM_GROUP_ID) return; // nunca sobrescreve o oficial
     const patch = { group_id: String(chat.id), group_link: this.groupLink() };
     if (chat.title) patch.group_name = chat.title;
@@ -177,7 +194,8 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     });
     if (user.status !== 'active') return this.send(msg.chat.id, '🚫 Conta bloqueada pelo administrador. Fale com o suporte.');
     if (text.startsWith('/')) this.states.delete(String(msg.from.id));
-    const state = this.states.get(String(msg.from.id));
+    let state = this.states.get(String(msg.from.id));
+    if (state?.expiresAt && state.expiresAt < Date.now()) { this.states.delete(String(msg.from.id)); state = null; }
     if (state && !text.startsWith('/')) return this.handleState(msg, user, state, text);
     if (text.startsWith('/start') || text === '/menu') {
       await this.send(msg.chat.id, `Olá, ${esc(msg.from.first_name || 'bem-vindo(a)')}! 👋\n<b>NEXA Rewards</b>: convide pessoas e entre no grupo oficial e acompanhe tudo por aqui.\n\n${TERMS}`, { reply_markup: this.menu() });
@@ -193,8 +211,8 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
   async handleState(msg, user, state, text) {
     const key = String(msg.from.id);
     try {
-      if (state.step === 'verify_name') { this.states.set(key, { step: 'verify_birth', name: text }); return this.send(msg.chat.id, 'Envie sua data de nascimento (DD/MM/AAAA).'); }
-      if (state.step === 'verify_birth') { { const m = text.trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/); const d = m && new Date(+m[3], +m[2]-1, +m[1]); if (!m || d.getDate() !== +m[1] || d.getMonth() !== +m[2]-1 || d > new Date() || +m[3] < 1900) throw new Error('Data inválida. Use DD/MM/AAAA.'); } this.states.set(key, { step: 'verify_cpf', name: state.name, birth: text.trim() }); return this.send(msg.chat.id, 'Agora envie seu CPF. O saque será exclusivo para a chave Pix desse CPF; outra chave ou outro CPF será recusado.'); }
+      if (state.step === 'verify_name') { this.setState(key, { step: 'verify_birth', name: text }); return this.send(msg.chat.id, 'Envie sua data de nascimento (DD/MM/AAAA).'); }
+      if (state.step === 'verify_birth') { { const m = text.trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/); const d = m && new Date(+m[3], +m[2]-1, +m[1]); if (!m || d.getDate() !== +m[1] || d.getMonth() !== +m[2]-1 || d > new Date() || +m[3] < 1900) throw new Error('Data inválida. Use DD/MM/AAAA.'); } this.setState(key, { step: 'verify_cpf', name: state.name, birth: text.trim() }); return this.send(msg.chat.id, 'Agora envie seu CPF. O saque será exclusivo para a chave Pix desse CPF; outra chave ou outro CPF será recusado.'); }
       if (state.step === 'verify_cpf') { const r = this.domain.verifyIdentity(user.id, text, text, { fullName: state.name, birthDate: state.birth }); this.states.delete(key); return this.send(msg.chat.id, `✅ Verificação registrada. CPF final ${r.cpf_last4}. Saques somente para a chave Pix CPF cadastrada. Antes de aprovar o saque, o administrador confere nome, nascimento e CPF; se houver divergência, o saque fica bloqueado até regularizar.`, { reply_markup: this.menu() }); }
       if (state.step === 'verify_pix') {
         const r = this.domain.verifyIdentity(user.id, state.cpf, text, { fullName: state.name, birthDate: state.birth });
@@ -254,7 +272,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
       const messages = {
         validated: '✅ Entrada no canal confirmada e indicação validada.',
         pending_budget: '✅ Entrada no canal confirmada. A recompensa aguarda orçamento de campanha reservado; ela não é paga com depósitos de usuários.',
-        not_member: `Você ainda não entrou no canal oficial (${channel}). Entre e toque em “Confirmar canal”.`,
+        not_member: `Você ainda não entrou no canal oficial (${esc(channel)}). Entre e toque em “Confirmar canal”.`,
         no_referral: '✅ Canal conferido. Você não entrou por link de indicação.',
         already_validated: '✅ Sua indicação já estava validada.',
         invalid: '⚠️ Esta indicação não pôde ser validada pelas regras antifraude. Qualquer informação ou dúvida, só falar com o suporte.'
@@ -271,6 +289,8 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     await this.api('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
     const action = String(cb.data || '');
     if (user.status !== 'active') return this.send(chatId, '🚫 Conta bloqueada pelo administrador. Fale com o suporte.');
+    if (['check_group','paid_check','wallet','history','withdraw'].includes(action) && this.throttled(user.id, action, 3000))
+      return this.send(chatId, '⏳ Aguarde alguns segundos e tente novamente.', { reply_markup: this.backKeyboard() });
     const eventFor = { profile:'profile', referrals:'referrals', invite:'referrals', link:'share_link', wallet:'wallet', level:'level', missions:'missions', ranking:'ranking', history:'history', group:'group', check_group:'group' };
     if (eventFor[action]) this.domain.recordEvent(user.id, eventFor[action]);
 
@@ -306,7 +326,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     }
     if (action === 'verify') {
       if (user.verified_at) return this.send(chatId, '✅ Conta já verificada. A verificação é feita uma única vez.', { reply_markup: this.backKeyboard() });
-      this.states.set(String(from.id), { step: 'verify_name' });
+      this.setState(String(from.id), { step: 'verify_name' });
       return this.send(chatId, 'Verificação: envie seu nome completo igual ao CPF.');
     }
     if (action === 'group') return this.send(chatId, this.groupText(this.domain.userById(user.id)), { reply_markup: this.groupKeyboard() });
@@ -330,11 +350,11 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
       if (!ok) return this.send(chatId, '🏦 <b>Sacar dinheiro</b>\nPara sacar, é obrigatório participar do grupo oficial. Entre no grupo e toque em VERIFICAR PARTICIPAÇÃO. Seu saldo não é apagado.', { reply_markup: this.groupKeyboard() });
       const a = this.domain.withdrawalAllowance(user.id);
       if (a.remaining_cents < 250) return this.send(chatId, `🏦 <b>Sacar dinheiro</b>\nLimite do nível ${a.level}: ${brl(a.limit_cents)} (${a.bands} faixa(s)); usado pago+pendente ${brl(a.used_cents)}; restante ${brl(a.remaining_cents)}.${a.next_level ? ` Nova faixa de R$ 2,50 só após aprovação manual para ${a.next_level}.` : ''}\nSeu saldo continua registrado.`, { reply_markup: this.backKeyboard([[{ text: '⭐ Meu nível', callback_data: 'level' }]]) });
-      this.states.set(String(from.id), { step: 'withdraw_amount' });
+      this.setState(String(from.id), { step: 'withdraw_amount' });
       return this.send(chatId, `🏦 <b>Sacar dinheiro</b>\nDigite o valor em reais.\nLimite por solicitação: R$ 2,50 • Restante nas suas faixas: ${brl(a.remaining_cents)}\nTaxa: 25% • Exemplo: R$ 2,50 → taxa R$ 0,63, você recebe R$ 1,87.\nPrimeiro saque após 5 indicações válidas. Aprovação sempre manual.`);
     }
     if (action === 'deposit') {
-      this.states.set(String(from.id), { step: 'deposit_amount' });
+      this.setState(String(from.id), { step: 'deposit_amount' });
       return this.send(chatId, '💳 <b>Depósito</b>\nDigite o valor em reais para gerar o QR Code Pix. Valor mínimo: R$ 10,00. O depósito fica em saldo separado.');
     }
     if (action === 'check_channel') return this.checkChannel(chatId, user);

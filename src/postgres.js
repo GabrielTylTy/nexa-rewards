@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS users (
   receita_checked_at TEXT, receita_check_note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_cpf_hash ON users(cpf_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_cpf_hash_unique ON users(cpf_hash) WHERE cpf_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_users_pix_key ON users(pix_key);
 CREATE TABLE IF NOT EXISTS wallets (
   user_id INTEGER PRIMARY KEY REFERENCES users(id),
@@ -82,9 +83,9 @@ CREATE TABLE IF NOT EXISTS wallets (
   total_rewards_cents INTEGER NOT NULL DEFAULT 0,
   total_deposits_cents INTEGER NOT NULL DEFAULT 0,
   total_withdrawn_cents INTEGER NOT NULL DEFAULT 0,
-  promo_cents INTEGER NOT NULL DEFAULT 0,
-  cashback_cents INTEGER NOT NULL DEFAULT 0,
-  store_credit_cents INTEGER NOT NULL DEFAULT 0,
+  promo_cents INTEGER NOT NULL DEFAULT 0 CHECK(promo_cents>=0),
+  cashback_cents INTEGER NOT NULL DEFAULT 0 CHECK(cashback_cents>=0),
+  store_credit_cents INTEGER NOT NULL DEFAULT 0 CHECK(store_credit_cents>=0),
   total_promo_cents INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS referrals (
