@@ -410,10 +410,11 @@ class Domain {
     };
   }
   adjustBalance(userId, amountCents) { const amt=Math.trunc(Number(amountCents)); if(!amt) throw new Error('Valor inválido'); const w=this.wallet(userId); if(w.available_cents+amt<0) throw new Error('Saldo insuficiente'); this.db.prepare('UPDATE wallets SET available_cents=available_cents+? WHERE user_id=?').run(amt,userId); this.ledger(userId,'admin_adjustment','available',amt,'admin',null,`admin:${userId}:${Date.now()}`,'Ajuste manual do admin'); this.notify(userId,'balance_adjusted',`Saldo atualizado pelo admin: ${brl(this.wallet(userId).available_cents)} disponível.`); return this.wallet(userId); }
+  adminAddReferral(userId) { const ghost=this.registerUser({telegramId:`admin-ref-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,firstName:'Indicação admin'}).user; const r=this.db.prepare("INSERT INTO referrals(referrer_id,referred_id,status,channel_joined_at) VALUES(?,?,'pending_channel',datetime('now'))").run(userId,ghost.id); const res=this.creditReferralIfBudget(Number(r.lastInsertRowid)); this.audit('admin.referral_added','user',userId,res.status); return res; }
   adminUsers(q = '') {
     const like = `%${q}%`;
     return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,
-      w.available_cents,w.pending_cents,w.blocked_cents,w.deposit_cents,w.total_rewards_cents,w.total_withdrawn_cents
+      w.available_cents,w.pending_cents,w.blocked_cents,w.promo_cents,w.deposit_cents,w.total_deposits_cents,w.total_rewards_cents,w.total_withdrawn_cents
       FROM users u JOIN wallets w ON w.user_id=u.id
       WHERE u.username LIKE ? OR u.first_name LIKE ? OR u.telegram_id LIKE ? OR u.cpf_last4 LIKE ?
       ORDER BY u.id DESC LIMIT 200`).all(like, like, like, like);
