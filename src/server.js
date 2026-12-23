@@ -90,6 +90,21 @@ function createApp(env = process.env) {
           query: Object.fromEntries(url.searchParams) });
         return json(res, result.status === 'invalid_signature' ? 401 : 200, result);
       }
+      if (req.method === 'POST' && url.pathname === '/webhooks/efi') {
+        // Recebe notificações Pix da Efí (exigência p/ envio). Só aceita e
+        // confirma: nenhum crédito/pagamento é feito a partir daqui — saque
+        // só marca pago com REALIZADO confirmado na API. Corpo é descartado
+        // (sem gravar PII), com limite e rate limit iguais ao do MP.
+        const ip = clientIp(req), now = Date.now();
+        const hit = webhookHits.get(ip);
+        if (!hit || hit.resetAt < now) { if (webhookHits.size > 5000) webhookHits.clear(); webhookHits.set(ip, { count: 1, resetAt: now + 60e3 }); }
+        else if (++hit.count > 120) return json(res, 429, { error: 'Muitas requisições' });
+        await new Promise(resolve => { let bytes = 0;
+          req.on('data', c => { bytes += c.length; if (bytes > 65536) req.destroy(); });
+          req.on('end', resolve); req.on('error', resolve); req.on('close', resolve); });
+        if (res.writableEnded || res.destroyed) return;
+        return json(res, 200, { ok: true });
+      }
       if (req.method === 'POST' && url.pathname === '/api/admin/login') {
         const blocked = csrfBlocked(req);
         if (blocked) return json(res, blocked, { error: blocked === 415 ? 'Content-Type deve ser application/json' : 'Origem não permitida' });

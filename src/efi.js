@@ -18,9 +18,11 @@ class EfiService {
     this.payoutsEnabled = String(env.EFI_PAYOUTS_ENABLED || 'false') === 'true';
     this.base = this.environment === 'homologation' || this.environment === 'sandbox'
       ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
+    this.webhookUrl = env.EFI_WEBHOOK_URL || 'https://nexa-rewards.onrender.com/webhooks/efi';
     this.transport = transport; // injetável p/ testes: (url, opts) => {status, data}
     this._agent = null;
     this._token = null; // {value, expiresAt}
+    this._webhookPromise = null; // registro do webhook: uma vez por processo
   }
   get configured() { return Boolean(this.clientId && this.clientSecret && this.certPemB64 && this.payerKey); }
 
@@ -71,6 +73,33 @@ class EfiService {
     return this._token.value;
   }
 
+  /**
+   * A Efí recusa envio Pix se a chave pagadora não tiver webhook cadastrado
+   * (HTTP 400). Registra PUT /v2/webhook/{chave} uma vez por processo, antes
+   * do primeiro envio; falha não marca como registrado (retry tenta de novo).
+   * x-skip-mtls-checking: o endpoint no Render não valida certificado cliente.
+   */
+  async ensureWebhook() {
+    if (!this._webhookPromise) {
+      this._webhookPromise = (async () => {
+        const put = token => this.request(`/v2/webhook/${encodeURIComponent(this.payerKey)}`, {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}`, 'x-skip-mtls-checking': 'true' },
+          body: JSON.stringify({ webhookUrl: this.webhookUrl })
+        });
+        let res = await put(await this.accessToken());
+        if (res.status === 401) { this._token = null; res = await put(await this.accessToken()); }
+        if (res.status >= 300) {
+          const detail = res.data?.mensagem || res.data?.message || res.data?.nome || '';
+          throw Object.assign(new Error(`Efí recusou o cadastro do webhook da chave pagadora (HTTP ${res.status}${detail ? `: ${detail}` : ''}); confira o escopo webhook.write da aplicação. Saque permanece aprovado para pagamento manual.`),
+            { code: 'EFI_WEBHOOK_FAILED', status: res.status });
+        }
+        return true;
+      })().catch(e => { this._webhookPromise = null; throw e; });
+    }
+    return this._webhookPromise;
+  }
+
   /** idEnvio determinístico (idempotência): mesmo saque = mesmo idEnvio. */
   static idEnvio(withdrawalId) { return `nexa${String(withdrawalId).padStart(20, '0')}`; }
 
@@ -93,6 +122,7 @@ class EfiService {
     });
     let res;
     try {
+      await this.ensureWebhook(); // sem webhook na chave, a Efí recusa o envio
       const token = await this.accessToken();
       res = await this.request(`/v2/gn/pix/${idEnvio}`, {
         method: 'PUT', headers: { Authorization: `Bearer ${token}` }, body });
