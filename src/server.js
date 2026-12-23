@@ -56,8 +56,13 @@ function createApp(env = process.env) {
   setTimeout(payoutLoop, 5000).unref?.();
   const secret = env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'); // sem segredo fixo conhecido: sessão só vale neste processo
   if (env.SESSION_SECRET && env.SESSION_SECRET.length < 32) console.warn('[segurança] SESSION_SECRET curto (<32 caracteres); gere um segredo longo');
-  const adminPassword = env.ADMIN_PASSWORD || '';
+  const adminPassword = typeof env.ADMIN_PASSWORD === 'string' ? env.ADMIN_PASSWORD : '';
   if (adminPassword && adminPassword.length < 12) console.warn('[segurança] ADMIN_PASSWORD curta (<12 caracteres); troque por uma senha longa e única');
+  // Sessão amarrada à senha vigente: trocar/remover ADMIN_PASSWORD invalida
+  // na hora todos os cookies já emitidos (sem isso, sessão antiga de 12h
+  // continuava entrando mesmo com a senha trocada/apagada no Render).
+  const passwordVersion = adminPassword
+    ? crypto.createHmac('sha256', secret).update('admin-password:' + adminPassword).digest('hex').slice(0, 32) : '';
   let healthCache = null;
   const staticCache = new Map(); // painel: arquivo lido 1x, ETag p/ 304
   const revokedSessions = new Set(); // jti revogados no logout (sessão não vale após sair)
@@ -68,6 +73,7 @@ function createApp(env = process.env) {
     return `${body}.${sig}`;
   };
   const verifySession = req => {
+    if (!adminPassword) return false; // sem senha configurada, nenhuma sessão vale
     const cookie = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith('admin_session='));
     if (!cookie) return false;
     const [body, sig] = cookie.slice('admin_session='.length).split('.');
@@ -75,7 +81,8 @@ function createApp(env = process.env) {
     const expected = crypto.createHmac('sha256', secret).update(body).digest('base64url');
     if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return false;
     try { const p = JSON.parse(Buffer.from(body, 'base64url').toString());
-      return p.role === 'admin' && typeof p.exp === 'number' && p.exp > Date.now() && p.exp <= Date.now() + 13 * 3600e3 && !revokedSessions.has(p.jti);
+      return p.role === 'admin' && p.pv === passwordVersion && typeof p.jti === 'string' && p.jti.length > 0
+        && typeof p.exp === 'number' && p.exp > Date.now() && p.exp <= Date.now() + 13 * 3600e3 && !revokedSessions.has(p.jti);
     } catch { return false; }
   };
   const SEC_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
@@ -156,8 +163,10 @@ function createApp(env = process.env) {
         const att = loginAttempts.get(ip) || { fails: 0, blockedUntil: 0 };
         if (att.blockedUntil > Date.now()) return json(res, 429, { error: 'Muitas tentativas; aguarde alguns minutos' });
         const { password } = await readBody(req, 16384);
-        const digest = v => crypto.createHash('sha256').update(String(v)).digest();
-        const ok = Boolean(adminPassword) && crypto.timingSafeEqual(digest(password || ''), digest(adminPassword));
+        const digest = v => crypto.createHash('sha256').update(v).digest();
+        // Só string exata: sem coerção (["senha"], 123, true etc. não entram).
+        const ok = Boolean(adminPassword) && typeof password === 'string' && password.length > 0
+          && crypto.timingSafeEqual(digest(password), digest(adminPassword));
         if (!ok) {
           att.fails += 1;
           if (att.fails >= 10) { att.blockedUntil = Date.now() + 15 * 60e3; att.fails = 0; }
@@ -167,7 +176,7 @@ function createApp(env = process.env) {
           return json(res, 401, { error: 'Senha inválida ou ADMIN_PASSWORD não configurada' });
         }
         loginAttempts.delete(ip);
-        const token = sign({ role: 'admin', jti: crypto.randomBytes(16).toString('hex'), exp: Date.now() + 12 * 3600e3 });
+        const token = sign({ role: 'admin', pv: passwordVersion, jti: crypto.randomBytes(16).toString('hex'), exp: Date.now() + 12 * 3600e3 });
         return json(res, 200, { ok: true }, { 'Set-Cookie': `admin_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200${secureCookie(req)}` });
       }
       if (url.pathname.startsWith('/api/admin/')) {
