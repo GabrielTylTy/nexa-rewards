@@ -50,6 +50,6 @@ services:
       - key: TELEGRAM_GROUP_LINK
         value: https://t.me/+d72JYSgXOWpiNGZh
       - key: TELEGRAM_GROUP_ID
-        sync: false
+        value: "-1006063141428"
       - key: TELEGRAM_GROUP_NAME
         value: Grupo oficial
