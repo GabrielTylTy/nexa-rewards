@@ -183,10 +183,9 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
   async handleState(msg, user, state, text) {
     const key = String(msg.from.id);
     try {
-      if (state.step === 'verify_cpf') {
-        this.states.set(key, { step: 'verify_pix', cpf: text });
-        return this.send(msg.chat.id, 'Agora envie sua chave Pix (e-mail, telefone, CPF ou aleatória).');
-      }
+      if (state.step === 'verify_name') { this.states.set(key, { step: 'verify_birth', name: text }); return this.send(msg.chat.id, 'Envie sua data de nascimento (DD/MM/AAAA).'); }
+      if (state.step === 'verify_birth') { if (!/^\d{2}\/\d{2}\/\d{4}$/.test(text.trim())) throw new Error('Data inválida. Use DD/MM/AAAA.'); this.states.set(key, { step: 'verify_cpf', name: state.name, birth: text.trim() }); return this.send(msg.chat.id, 'Agora envie seu CPF. O saque será exclusivo para a chave Pix desse CPF; outra chave ou outro CPF será recusado.'); }
+      if (state.step === 'verify_cpf') { const r = this.domain.verifyIdentity(user.id, text, text); this.states.delete(key); return this.send(msg.chat.id, `✅ Conta verificada. CPF final ${r.cpf_last4}. Saques somente para a chave Pix CPF cadastrada.`, { reply_markup: this.menu() }); }
       if (state.step === 'verify_pix') {
         const r = this.domain.verifyIdentity(user.id, state.cpf, text);
         this.states.delete(key);
@@ -285,8 +284,8 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
       return this.send(chatId, `🏆 <b>Ranking ${labels[period] || period}</b>\n${text || 'Ainda sem indicações válidas.'}`, { reply_markup: this.backKeyboard() });
     }
     if (action === 'verify') {
-      this.states.set(String(from.id), { step: 'verify_cpf' });
-      return this.send(chatId, 'Envie seu CPF (somente para verificação antifraude e saque).');
+      this.states.set(String(from.id), { step: 'verify_name' });
+      return this.send(chatId, 'Verificação: envie seu nome completo igual ao CPF.');
     }
     if (action === 'group') return this.send(chatId, this.groupText(this.domain.userById(user.id)), { reply_markup: this.groupKeyboard() });
     if (action === 'check_group') {

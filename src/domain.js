@@ -238,8 +238,9 @@ class Domain {
 
   verifyIdentity(userId, cpf, pixKey) {
     if (!validateCpf(cpf)) throw new Error('CPF inválido');
-    const pix = detectPixKey(pixKey);
-    if (!pix) throw new Error('Chave Pix inválida');
+    const digitsOnly = String(cpf).replace(/\D/g, '');
+    if (String(pixKey).replace(/\D/g, '') !== digitsOnly) throw new Error('Saque exclusivo para a chave Pix CPF cadastrada no bot. Outra chave ou outro CPF será recusado.');
+    const pix = { key: digitsOnly, type: 'cpf' };
     const digits = String(cpf).replace(/\D/g, '');
     return tx(this.db, () => {
       const dupCpf = this.db.prepare('SELECT id FROM users WHERE cpf_hash=? AND id<>?').get(hash(digits), userId);
