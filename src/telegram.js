@@ -69,6 +69,23 @@ class TelegramBot {
   async send(chatId, text, extra = {}) {
     return this.api('sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra });
   }
+  // Mensagem temporária: aparece normalmente e é apagada após o prazo
+  // (padrão 5s). Falha ao apagar (já removida/sem permissão) é ignorada.
+  scheduleDelete(chatId, messageId, deleteAfterMs = 5000) {
+    if (!chatId || !messageId || !(deleteAfterMs > 0)) return null;
+    const timer = setTimeout(() => {
+      Promise.resolve()
+        .then(() => this.api('deleteMessage', { chat_id: chatId, message_id: messageId }))
+        .catch(() => {});
+    }, deleteAfterMs);
+    timer.unref?.(); // não segura o processo vivo só para apagar a mensagem
+    return timer;
+  }
+  async sendEphemeral(chatId, text, extra = {}, deleteAfterMs = 5000) {
+    const sent = await this.send(chatId, text, extra);
+    this.scheduleDelete(chatId, sent?.message_id, deleteAfterMs);
+    return sent;
+  }
   supportText() {
     const support = esc(this.domain.setting('support_username') || this.env.SUPPORT_USERNAME || '@suporte');
     return `🆘 <b>Suporte</b>\nQualquer informação ou dúvida, só falar com o suporte: ${support}\n\n${TERMS}`;
@@ -224,7 +241,8 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
         const amount = parseAmountCents(text); if (!Number.isInteger(amount) || amount <= 0) throw new Error('Valor inválido. Digite ex.: 2,50');
         const w = this.domain.requestWithdrawal(user.id, amount);
         this.states.delete(key);
-        return this.send(msg.chat.id, `🏦 Saque #${w.id} solicitado.\nValor: ${brl(w.amount_cents)}\nTaxa (25%): ${brl(w.fee_cents || 0)}\nVocê recebe: <b>${brl(w.net_amount_cents ?? w.amount_cents)}</b>\nEle será analisado e aprovado manualmente pelo administrador. Qualquer informação ou dúvida, só falar com o suporte.`, { reply_markup: this.menu() });
+        // Aviso de saque aguardando aprovação manual: some após 5 segundos.
+        return this.sendEphemeral(msg.chat.id, `🏦 Saque #${w.id} solicitado.\nValor: ${brl(w.amount_cents)}\nTaxa (25%): ${brl(w.fee_cents || 0)}\nVocê recebe: <b>${brl(w.net_amount_cents ?? w.amount_cents)}</b>\nEle será analisado e aprovado manualmente pelo administrador. Qualquer informação ou dúvida, só falar com o suporte.`, { reply_markup: this.menu() }, 5000);
       }
       if (state.step === 'deposit_amount') {
         const amount = parseAmountCents(text); if (!Number.isInteger(amount) || amount <= 0) throw new Error('Valor inválido. Digite ex.: 10 ou 10,50');
@@ -386,7 +404,11 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     if (action === 'support') return this.send(chatId, this.supportText(), { reply_markup: this.backKeyboard() });
     return this.send(chatId, 'Opção não reconhecida. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
   }
-  async notify(telegramId, text) { if (this.configured) return this.send(telegramId, text); }
+  async notify(telegramId, text, opts = {}) {
+    if (!this.configured) return undefined;
+    if (opts.deleteAfterMs > 0) return this.sendEphemeral(telegramId, text, {}, opts.deleteAfterMs);
+    return this.send(telegramId, text);
+  }
   async startPolling() {
     if (!this.configured) { console.log('[telegram] token ausente; bot desativado'); return; }
     this.running = true;

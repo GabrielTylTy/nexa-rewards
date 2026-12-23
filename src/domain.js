@@ -395,7 +395,8 @@ class Domain {
         VALUES(?,?,?,?,?,?,?,?)`).run(userId, amount, fee, net, user.cpf_last4, user.pix_key, user.pix_key_type, user.risk_score);
       const id = Number(info.lastInsertRowid);
       this.ledger(userId, 'withdrawal_hold', 'blocked', -amount, 'withdrawal', id, `withdrawal-hold:${id}`, 'Saque solicitado — aguardando aprovação manual');
-      this.notify(userId, 'withdrawal_requested', `Saque #${id} de ${brl(amount)} (taxa ${brl(fee)}, líquido ${brl(net)}) aguardando análise manual.`);
+      // Aviso de saque aguardando aprovação manual: some após 5 segundos.
+      this.notify(userId, 'withdrawal_requested', `Saque #${id} de ${brl(amount)} (taxa ${brl(fee)}, líquido ${brl(net)}) aguardando análise manual.`, { deleteAfterMs: 5000 });
       return this.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(id);
     });
   }
@@ -678,13 +679,13 @@ class Domain {
   }
 
   // ---------- Notificações ----------
-  notify(userId, type, text) {
+  notify(userId, type, text, opts = {}) {
     try {
       const info = this.db.prepare('INSERT INTO notifications(user_id,type,text) VALUES(?,?,?)').run(userId, type, text);
       const row = this.db.prepare('SELECT * FROM notifications WHERE id=?').get(Number(info.lastInsertRowid));
       if (this.notifier && userId) {
         const user = this.userById(userId);
-        if (user) Promise.resolve().then(() => this.notifier(user.telegram_id, text))
+        if (user) Promise.resolve().then(() => this.notifier(user.telegram_id, text, opts))
           .then(() => this.db.prepare("UPDATE notifications SET status='sent',sent_at=datetime('now') WHERE id=?").run(row.id))
           .catch(e => this.db.prepare("UPDATE notifications SET status='failed',detail=? WHERE id=?").run(String(e.message || e).slice(0, 500), row.id));
       }

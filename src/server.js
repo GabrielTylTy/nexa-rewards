@@ -17,7 +17,7 @@ function createApp(env = process.env) {
   const efi = new EfiService(env);
   const payoutProvider = () => efi.payoutsEnabled ? efi : mp; // Efí tem prioridade p/ saque automático
   const bot = new TelegramBot({ domain, mp, env });
-  domain.notifier = (telegramId, text) => bot.notify(telegramId, text);
+  domain.notifier = (telegramId, text, opts) => bot.notify(telegramId, text, opts);
   let syncing = false;
   const syncAllDeposits = async (list) => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of (list ?? domain.allPendingDeposits())) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } } finally { syncing = false; } };
   const syncLoop=async()=>{ const list=mp.configured?domain.allPendingDeposits():[]; const had=list.length>0; if(had) await syncAllDeposits(list); setTimeout(syncLoop, had?5000:20000).unref?.(); }; setTimeout(syncLoop,5000).unref?.();
@@ -226,7 +226,8 @@ function createApp(env = process.env) {
             domain.db.prepare('INSERT INTO payout_transactions(withdrawal_id,status,detail) VALUES(?,?,?)')
               .run(w.id, 'awaiting_manual_or_payouts', e.message);
             domain.audit('withdrawal.approve_pay_blocked', 'withdrawal', w.id, e.message);
-            const u2 = domain.userById(w.user_id); if (u2) bot.notify(u2.telegram_id, `🏦 Saque #${w.id} aprovado, aguardando pagamento manual.`).catch(() => {});
+            // Aviso de saque aguardando pagamento manual: some após 5 segundos.
+            const u2 = domain.userById(w.user_id); if (u2) bot.notify(u2.telegram_id, `🏦 Saque #${w.id} aprovado, aguardando pagamento manual.`, { deleteAfterMs: 5000 }).catch(() => {});
             return json(res, 200, { withdrawal: w, payout: { status: 'not_started', limitation: e.message } });
           }
         }
