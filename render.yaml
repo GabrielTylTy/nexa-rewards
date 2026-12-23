@@ -42,6 +42,20 @@ services:
         sync: false
       - key: MP_PAYOUT_NOTIFICATION_URL
         sync: false
+      # Efí Pix envio (saque automático): credenciais/certificado só no painel.
+      - key: EFI_PAYOUTS_ENABLED
+        value: "false"
+      - key: EFI_CLIENT_ID
+        sync: false
+      - key: EFI_CLIENT_SECRET
+        sync: false
+      # PEM (certificado+chave) em base64, colar só no painel do Render.
+      - key: EFI_CERT_PEM
+        sync: false
+      - key: EFI_PAYER_PIX_KEY
+        sync: false
+      - key: EFI_ENVIRONMENT
+        value: production
       # Regras finais da NEXA (valores em centavos). Orçamento 0 = nenhuma
       # recompensa é creditada até o dono reservar orçamento no painel.
       - key: REWARD_CENTS
