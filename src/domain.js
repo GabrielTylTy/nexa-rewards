@@ -332,6 +332,7 @@ class Domain {
     const info = this.db.prepare('INSERT INTO deposits(user_id,amount_cents) VALUES(?,?)').run(userId, amount);
     return this.db.prepare('SELECT * FROM deposits WHERE id=?').get(Number(info.lastInsertRowid));
   }
+  allPendingDeposits() { return this.db.prepare("SELECT * FROM deposits WHERE status='pending' AND provider_payment_id IS NOT NULL ORDER BY id LIMIT 50").all(); }
   pendingDeposits(userId) { return this.db.prepare("SELECT * FROM deposits WHERE user_id=? AND status='pending' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 10").all(userId); }
   attachDepositProvider(id, providerPaymentId, qrCode, qrBase64, ticketUrl) {
     this.db.prepare("UPDATE deposits SET status='pending',provider_payment_id=?,qr_code=?,qr_code_base64=?,ticket_url=? WHERE id=?")
@@ -351,6 +352,7 @@ class Domain {
       this.db.prepare('UPDATE wallets SET deposit_cents=deposit_cents+?,total_deposits_cents=total_deposits_cents+? WHERE user_id=?')
         .run(d.amount_cents, d.amount_cents, d.user_id);
       this.ledger(d.user_id, 'deposit', 'deposit', d.amount_cents, 'deposit', d.id, `deposit:${d.id}`, 'Depósito Pix confirmado (saldo separado, não financia recompensas)');
+      this.notify(d.user_id, 'deposit_paid', `✅ <b>Depósito creditado!</b>\nValor: <b>${brl(d.amount_cents)}</b>\nSeu saldo de depósitos e suas missões já foram atualizados automaticamente.`);
       return { status: 'paid', deposit: this.db.prepare('SELECT * FROM deposits WHERE id=?').get(d.id) };
     });
   }

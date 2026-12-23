@@ -16,6 +16,8 @@ function createApp(env = process.env) {
   const mp = new MercadoPagoService(env);
   const bot = new TelegramBot({ domain, mp, env });
   domain.notifier = (telegramId, text) => bot.notify(telegramId, text);
+  const syncAllDeposits = async () => { if (!mp.configured) return; for (const d of domain.allPendingDeposits()) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100)); } catch {} } };
+  setInterval(syncAllDeposits, 5000).unref?.();
   const secret = env.SESSION_SECRET || 'dev-only-change-me';
   const adminPassword = env.ADMIN_PASSWORD || '';
 
