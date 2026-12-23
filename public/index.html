@@ -1,13 +1,15 @@
 <!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>NEXA Rewards — Admin</title><link rel="stylesheet" href="/admin.css"></head>
+<title>NEXA Rewards — Admin</title><meta name="theme-color" content="#0b1020"><link rel="icon" href="data:,"><link rel="stylesheet" href="/admin.css"></head>
 <body>
 <header><div><h1>NEXA Rewards</h1><p>Painel administrativo • saque 100% manual • níveis com aprovação manual • recompensa só com orçamento reservado</p></div>
-<button id="logout" class="ghost hidden">Sair</button></header>
+<button type="button" id="logout" class="ghost hidden">Sair</button></header>
 <main>
 <section id="login" class="card narrow"><h2>Entrar</h2><p>Senha definida em <code>ADMIN_PASSWORD</code>.</p>
-<input id="password" type="password" placeholder="Senha do admin" autocomplete="current-password">
-<button id="loginBtn">Entrar</button><p id="loginError" class="error"></p></section>
+<form id="loginForm"><label for="password">Senha do admin</label>
+<input id="password" type="password" placeholder="Senha do admin" autocomplete="current-password" required>
+<button type="submit" id="loginBtn">Entrar</button></form><p id="loginError" class="error" role="alert"></p></section>
 <div id="app" class="hidden">
+<p id="panelStatus" class="error" role="status" aria-live="polite"></p>
 <section class="grid" id="stats"></section>
 <nav class="card nav">
 <a href="#config">Configuração</a><a href="#levels">Aprovação de níveis</a><a href="#withdrawalsCard">Saques</a>
@@ -16,19 +18,19 @@
 </nav>
 <section class="card" id="config"><h2>Configuração da campanha</h2>
 <div class="formgrid">
-<label>Recompensa Bronze (centavos)<input id="reward_cents" type="number" min="0"></label>
-<label>Orçamento reservado (centavos)<input id="campaign_budget_cents" type="number" min="0"></label>
-<label>Saque mínimo (centavos)<input id="min_withdraw_cents" type="number" min="0"></label>
-<label>Teto por saque (centavos)<input id="max_withdraw_cents" type="number" min="0"></label>
-<label>Teto lançamento promo (centavos)<input id="max_credit_entry_cents" type="number" min="0"></label>
-<label>Retenção (horas)<input id="retention_hours" type="number" min="0"></label>
-<label>Taxa de saque (bps; 2500 = 25%)<input id="withdraw_fee_bps" type="number" min="0" max="10000"></label>
+<label>Recompensa Bronze (centavos)<input id="reward_cents" type="number" inputmode="numeric" step="1" min="0"></label>
+<label>Orçamento reservado (centavos)<input id="campaign_budget_cents" type="number" inputmode="numeric" step="1" min="0"></label>
+<label>Saque mínimo (centavos)<input id="min_withdraw_cents" type="number" inputmode="numeric" step="1" min="0"></label>
+<label>Teto por saque (centavos)<input id="max_withdraw_cents" type="number" inputmode="numeric" step="1" min="0"></label>
+<label>Teto lançamento promo (centavos)<input id="max_credit_entry_cents" type="number" inputmode="numeric" step="1" min="0"></label>
+<label>Retenção (horas)<input id="retention_hours" type="number" inputmode="numeric" step="1" min="0"></label>
+<label>Taxa de saque (bps; 2500 = 25%)<input id="withdraw_fee_bps" type="number" inputmode="numeric" step="1" min="0" max="10000"></label>
 <label>Canal oficial<input id="channel_id" placeholder="@SeuCanal"></label>
 <label>Grupo oficial — nome<input id="group_name"></label>
 <label>Grupo oficial — ID numérico<input id="group_id" placeholder="-100..."></label>
 <label>Grupo oficial — link de convite<input id="group_link"></label>
 <label>Suporte<input id="support_username" placeholder="@suporte"></label>
-</div><button id="saveSettings">Salvar e liberar pendências com orçamento</button>
+</div><button type="button" id="saveSettings">Salvar e liberar pendências com orçamento</button>
 <p class="note">Depósito mínimo de R$ 10,00, em saldo separado, sem financiar recompensas; é missão por nível (R$ 10/15/20/30/45 acumulados). Taxa de saque de 25% informada antes da solicitação. Faixas: cada nível aprovado libera R$ 2,50 bruto (pago+pendente); saldo não é confiscado. Níveis: Bronze R$0,50 • Prata R$1,00 • Ouro R$1,50 • Diamante R$2,00 • Elite R$2,50 — evolução sempre manual.</p></section>
 
 <section class="card" id="levels"><h2>Aprovação de níveis</h2><div class="tablewrap"><table id="levelRequests"></table></div></section>
@@ -37,7 +39,7 @@
 <p class="note">“Aprovar e Pagar” aprova e só inicia payout se o Mercado Pago Payouts estiver realmente habilitado/configurado. Sem isso, fica aprovado aguardando pagamento manual — nunca é marcado pago sem confirmação.</p>
 <div class="tablewrap"><table id="withdrawals"></table></div></section>
 
-<section class="card" id="usersCard"><h2>Usuários</h2><input id="search" placeholder="Buscar nome, @usuário, Telegram ID ou final do CPF">
+<section class="card" id="usersCard"><h2>Usuários</h2><label for="search">Buscar usuário</label><input id="search" type="search" autocomplete="off" placeholder="Buscar nome, @usuário, Telegram ID ou final do CPF">
 <div class="tablewrap"><table id="users"></table></div>
 <div id="profileBox"></div></section>
 
@@ -46,25 +48,25 @@
 
 <section class="card" id="groupCard"><h2>Grupo oficial</h2>
 <p class="note">Participação obrigatória só para solicitar saque. O link de convite não substitui o ID numérico; o bot precisa conseguir consultar membros via getChatMember.</p>
-<div id="groupStatus"></div><button id="testGroup">Testar integração do grupo</button>
+<div id="groupStatus"></div><button type="button" id="testGroup">Testar integração do grupo</button>
 <div class="tablewrap"><table id="groupChecks"></table></div></section>
 
 <section class="card" id="missionsCard"><h2>Missões e campanhas</h2>
 <div class="formgrid">
 <label>Título da missão<input id="mission_title"></label>
-<label>Recompensa promo (centavos, máx. R$25)<input id="mission_reward" type="number" min="0" value="0"></label>
-<label>Meta (quantidade)<input id="mission_target" type="number" min="1" value="1"></label>
+<label>Recompensa promo (centavos, máx. R$25)<input id="mission_reward" type="number" inputmode="numeric" step="1" min="0" value="0"></label>
+<label>Meta (quantidade)<input id="mission_target" type="number" inputmode="numeric" step="1" min="1" value="1"></label>
 <label>Nível<select id="mission_level"><option>Bronze</option><option>Prata</option><option>Ouro</option><option>Diamante</option><option>Elite</option></select></label>
 <label>Tipo de meta<select id="mission_goal"><option value="referrals">Indicações válidas</option><option value="deposit">Depósito voluntário confirmado</option><option value="profile">Perfil verificado</option><option value="explore">Áreas do bot acessadas</option><option value="share_link">Link compartilhado/aberto</option><option value="active_days">Dias ativos</option><option value="campaign_manual">Campanha oficial</option></select></label>
 <label>Descrição<input id="mission_desc"></label>
 <label>Período<select id="mission_period"><option value="daily">Diária</option><option value="weekly">Semanal</option><option value="monthly">Mensal</option><option value="special">Especial</option></select></label>
-</div><button id="addMission">Salvar missão</button>
+</div><button type="button" id="addMission">Salvar missão</button>
 <div class="tablewrap"><table id="missions"></table></div>
 <h3>Campanha</h3><div class="formgrid">
 <label>Título<input id="campaign_title"></label>
-<label>Orçamento (centavos)<input id="campaign_budget" type="number" min="0" value="0"></label>
+<label>Orçamento (centavos)<input id="campaign_budget" type="number" inputmode="numeric" step="1" min="0" value="0"></label>
 <label>Descrição<input id="campaign_desc"></label>
-</div><button id="addCampaign">Salvar campanha</button>
+</div><button type="button" id="addCampaign">Salvar campanha</button>
 <div class="tablewrap"><table id="campaigns"></table></div></section>
 
 <section class="card" id="fraudCard"><h2>Antifraude</h2><div class="tablewrap"><table id="fraud"></table></div></section>

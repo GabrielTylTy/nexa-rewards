@@ -14,3 +14,25 @@ button.secondary{background:#334155;color:#fff}button.danger{background:#ef4444;
 .nav{display:flex;flex-wrap:wrap;gap:14px}.nav a{color:#7dd3fc;text-decoration:none;font-weight:600}
 select{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0b1020;color:#fff;margin:6px 0 12px}
 .pre{overflow:auto;background:#0b1020;border:1px solid #263154;border-radius:12px;padding:14px;font-size:12px}
+/* Auditoria painel: mobile, toque, foco e tabelas */
+input,select{font-size:16px} /* evita zoom automático no iOS ao focar */
+button{min-height:44px;touch-action:manipulation}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #7dd3fc;outline-offset:2px}
+.tablewrap{overflow:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+th{position:sticky;top:0;background:#131a30;z-index:1}
+td.break{word-break:break-all}
+.badge{display:inline-block;white-space:nowrap}
+.stat b{overflow-wrap:anywhere}
+.pre{white-space:pre-wrap;word-break:break-word}
+#panelStatus:empty{display:none}
+#profileBox:empty{display:none}
+#profileBox{margin-top:16px;border-top:1px solid #263154;padding-top:8px}
+@media(max-width:640px){
+  main{padding:14px 10px}.card{padding:14px;border-radius:14px}
+  .grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+  .formgrid{grid-template-columns:1fr}
+  table{min-width:640px}th,td{padding:8px 6px}
+  .nav{gap:10px}.stat{padding:12px}.stat b{font-size:20px}
+  header{padding:16px}h1{font-size:24px}
+}
