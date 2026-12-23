@@ -27,6 +27,7 @@ const normalize = rows => rows.map(row => {
 let client = null;      // pg Client
 let pglite = null;      // apenas testes (driver injetado, pacote dev)
 let inTransaction = false;
+let txBroken = false; // conexão caiu no meio da transação: nada mais grava até o ROLLBACK
 
 async function connectPg() {
   const { Client, types } = require('pg');
@@ -73,6 +74,10 @@ async function execSql(sql) {
 }
 
 async function querySql(sql, params) {
+  if (txBroken) {
+    if (/^\s*(ROLLBACK|COMMIT|BEGIN)\b/i.test(sql)) { txBroken = false; inTransaction = false; return { rows: [], rowCount: 0 }; }
+    throw new Error('Transação perdida por queda de conexão com o Postgres; operação abortada sem gravar');
+  }
   await ensure();
   if (/^\s*BEGIN\b/i.test(sql)) inTransaction = true;
   try {
@@ -91,7 +96,9 @@ async function querySql(sql, params) {
     // emite ROLLBACK via tx(). Se a conexão caiu, força reconexão na próxima.
     if (!pglite && /connection|terminated|closed|ECONNRESET|ETIMEDOUT/i.test(String(e.message || e))) {
       try { await client?.end(); } catch {}
-      client = null; inTransaction = false;
+      client = null;
+      if (inTransaction) txBroken = true;
+      inTransaction = false;
     }
     throw e;
   }

@@ -276,10 +276,16 @@ function migrate(db) {
 
 }
 
+const txDepth = new WeakMap();
 function tx(db, fn) {
+  // Reentrante: chamadas aninhadas participam da transação externa, sem
+  // BEGIN dentro de BEGIN (erro no SQLite e no Postgres).
+  if ((txDepth.get(db) || 0) > 0) return fn();
   db.exec('BEGIN IMMEDIATE');
+  txDepth.set(db, 1);
   try { const r = fn(); db.exec('COMMIT'); return r; }
   catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+  finally { txDepth.delete(db); }
 }
 
 // Seleção de persistência: DATABASE_URL=postgres://... (Neon) usa Postgres

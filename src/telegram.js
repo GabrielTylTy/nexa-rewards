@@ -184,6 +184,8 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
       if (user.referred_by) await this.checkGroupForReferral(msg.chat.id, user);
       return;
     }
+    if (/^\d{3}\.?\d{3}\.?\d{3}-?\d{2}$/.test(text.replace(/\s/g, '')) && !user.verified_at)
+      return this.send(msg.chat.id, '⚠️ Não envie seu CPF solto no chat. Toque em Verificar conta para fazer a verificação pelo fluxo seguro e apague a mensagem com o CPF.', { reply_markup: this.backKeyboard([[{ text: '✅ Verificar conta (CPF/Pix)', callback_data: 'verify' }]]) });
     if (text === '/suporte') return this.send(msg.chat.id, this.supportText(), { reply_markup: this.menu() });
     if (text === '/carteira') { await this.syncDeposits(user.id); return this.send(msg.chat.id, this.walletText(user.id), { reply_markup: this.backKeyboard([[{ text: '💳 Depósito', callback_data: 'deposit' }]]) }); }
     return this.send(msg.chat.id, 'Escolha uma opção no menu. Qualquer informação ou dúvida, só falar com o suporte.', { reply_markup: this.menu() });
@@ -286,7 +288,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     ]) }); }
     if (action === 'history') { await this.syncDeposits(user.id);
       const rows = this.domain.history(user.id, 15);
-      const text = rows.length ? rows.map(t => `${t.created_at} • ${esc(t.description || t.type)}: ${brl(t.amount_cents)}`).join('\n') : 'Nenhuma movimentação ainda.';
+      const text = rows.length ? rows.map(t => `${t.created_at} • ${esc(String(t.description || t.type).slice(0, 90))}: ${brl(t.amount_cents)}`).join('\n') : 'Nenhuma movimentação ainda.';
       return this.send(chatId, `🧾 <b>Histórico financeiro</b>\n${text}`, { reply_markup: this.backKeyboard() });
     }
     if (action === 'ranking') {
@@ -353,7 +355,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
         .join('\n')).join('\n\n');
       const kb = rows.filter(m => m.unlocked && !m.completed).slice(0, 20)
         .map(m => [{ text: `Resgatar: ${m.title}`.slice(0, 60), callback_data: `claim:${m.id}` }]);
-      return this.send(chatId, `🎯 <b>Missões por nível</b>\nComplete as missões do seu nível para avançar.\n\n${text}`, { reply_markup: this.backKeyboard(kb) });
+      return this.send(chatId, `🎯 <b>Missões por nível</b>\nComplete as missões do seu nível para avançar.\n\n${text.slice(0, 3800)}`, { reply_markup: this.backKeyboard(kb) });
     }
     if (action.startsWith('claim:')) {
       try {

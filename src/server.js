@@ -18,7 +18,7 @@ function createApp(env = process.env) {
   let syncing = false;
   const syncAllDeposits = async () => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of domain.allPendingDeposits()) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100)); } catch {} } } finally { syncing = false; } };
   setInterval(syncAllDeposits, 5000).unref?.();
-  const secret = env.SESSION_SECRET || 'dev-only-change-me';
+  const secret = env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'); // sem segredo fixo conhecido: sessão só vale neste processo
   const adminPassword = env.ADMIN_PASSWORD || '';
 
   const sign = payload => {
@@ -39,14 +39,17 @@ function createApp(env = process.env) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...headers }); res.end(JSON.stringify(data));
   };
   const readBody = req => new Promise((resolve, reject) => {
-    let raw = ''; req.on('data', c => { raw += c; if (raw.length > 1e6) req.destroy(); });
-    req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(new Error('JSON inválido')); } });
-    req.on('error', reject);
+    let raw = ''; let done = false;
+    req.on('data', c => { raw += c; if (raw.length > 1e6 && !done) { done = true; reject(new Error('Corpo da requisição muito grande')); req.destroy(); } });
+    req.on('end', () => { if (done) return; done = true; try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(new Error('JSON inválido')); } });
+    req.on('error', e => { if (!done) { done = true; reject(e); } });
   });
+  const loginAttempts = new Map(); // ip -> {fails, blockedUntil}
+  const secureCookie = req => String(req.headers['x-forwarded-proto'] || '').includes('https') ? '; Secure' : '';
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
     try {
+      const url = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/health') {
         return json(res, 200, { ok: true, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
           payouts_enabled: mp.payoutsEnabled, payouts_limitation: mp.payoutsEnabled ? 'contrato precisa validação' : 'Payouts não habilitados; saque aprovado aguarda pagamento manual', campaign_available_cents: domain.campaignAvailableCents() });
@@ -59,10 +62,21 @@ function createApp(env = process.env) {
         return json(res, result.status === 'invalid_signature' ? 401 : 200, result);
       }
       if (req.method === 'POST' && url.pathname === '/api/admin/login') {
+        const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+        const att = loginAttempts.get(ip) || { fails: 0, blockedUntil: 0 };
+        if (att.blockedUntil > Date.now()) return json(res, 429, { error: 'Muitas tentativas; aguarde alguns minutos' });
         const { password } = await readBody(req);
-        if (!adminPassword || password !== adminPassword) return json(res, 401, { error: 'Senha inválida ou ADMIN_PASSWORD não configurada' });
+        const given = Buffer.from(String(password || '')), expected = Buffer.from(adminPassword);
+        const ok = Boolean(adminPassword) && given.length === expected.length && crypto.timingSafeEqual(given, expected);
+        if (!ok) {
+          att.fails += 1;
+          if (att.fails >= 10) { att.blockedUntil = Date.now() + 15 * 60e3; att.fails = 0; }
+          loginAttempts.set(ip, att);
+          return json(res, 401, { error: 'Senha inválida ou ADMIN_PASSWORD não configurada' });
+        }
+        loginAttempts.delete(ip);
         const token = sign({ role: 'admin', exp: Date.now() + 12 * 3600e3 });
-        return json(res, 200, { ok: true }, { 'Set-Cookie': `admin_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200` });
+        return json(res, 200, { ok: true }, { 'Set-Cookie': `admin_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200${secureCookie(req)}` });
       }
       if (url.pathname.startsWith('/api/admin/')) {
         if (!verifySession(req)) return json(res, 401, { error: 'Não autorizado' });
@@ -123,6 +137,8 @@ function createApp(env = process.env) {
           let w = domain.db.prepare('SELECT * FROM withdrawals WHERE id=?').get(Number(m[1]));
           if (!w) return json(res, 404, { error: 'Saque não encontrado' });
           if (w.status === 'paid') return json(res, 200, { withdrawal: w, payout: { status: 'already_paid' } });
+          if (!['pending_manual','in_analysis','approved_pending_payout','payment_processing','payment_failed'].includes(w.status))
+            return json(res, 400, { error: `Saque em status ${w.status} não pode ser aprovado/pago` });
           domain.assertReceitaChecked(w.user_id); // pendente/divergente: não aprova nem inicia payout
           if (w.status === 'pending_manual' || w.status === 'in_analysis') w = domain.decideWithdrawal(w.id, 'approve', note || '');
           try {
