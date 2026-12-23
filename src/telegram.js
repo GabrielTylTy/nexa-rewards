@@ -169,6 +169,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     const { user, created } = this.domain.registerUser({
       telegramId: msg.from.id, username: msg.from.username, firstName: msg.from.first_name, lastName: msg.from.last_name, languageCode: msg.from.language_code, referralCode: startCode
     });
+    if (user.status !== 'active') return this.send(msg.chat.id, '🚫 Conta bloqueada pelo administrador. Fale com o suporte.');
     const state = this.states.get(String(msg.from.id));
     if (state && !text.startsWith('/')) return this.handleState(msg, user, state, text);
     if (text.startsWith('/start') || text === '/menu') {

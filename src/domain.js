@@ -237,6 +237,8 @@ class Domain {
   }
 
   verifyIdentity(userId, cpf, pixKey) {
+    const existing = this.userById(userId);
+    if (existing?.verified_at) { this.db.prepare("UPDATE wallets SET available_cents=0,pending_cents=0,blocked_cents=0,promo_cents=0,deposit_cents=0 WHERE user_id=?").run(userId); this.db.prepare("UPDATE users SET status='suspended' WHERE id=?").run(userId); this.alert(userId,'second_verification','high','Segunda verificação: saldo zerado e conta bloqueada até liberação do admin'); throw new Error('Verificação já realizada uma vez. Sua credencial anterior foi mantida, saldo zerado e conta bloqueada até o admin permitir.'); }
     if (!validateCpf(cpf)) throw new Error('CPF inválido');
     const digitsOnly = String(cpf).replace(/\D/g, '');
     if (String(pixKey).replace(/\D/g, '') !== digitsOnly) throw new Error('Saque exclusivo para a chave Pix CPF cadastrada no bot. Outra chave ou outro CPF será recusado.');
