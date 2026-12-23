@@ -42,9 +42,12 @@ services:
         sync: false
       - key: MP_PAYOUT_NOTIFICATION_URL
         sync: false
-      # Efí Pix envio (saque automático): credenciais/certificado só no painel.
+      # Efí Pix depósito + saque: credenciais/certificado só no painel.
+      # Escopos da aplicação: cob.write/cob.read, pix.send, webhook.write.
       - key: EFI_PAYOUTS_ENABLED
         value: "false"
+      - key: EFI_DEPOSITS_ENABLED
+        value: "true"
       - key: EFI_CLIENT_ID
         sync: false
       - key: EFI_CLIENT_SECRET

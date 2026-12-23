@@ -2,6 +2,11 @@
 const https = require('node:https');
 
 /**
+ * Depósito e saque Pix pela Efí.
+ * Depósito: cobrança Pix PUT /v2/cob/{txid} (txid determinístico por
+ * depósito = idempotente) + QR em GET /v2/loc/{id}/qrcode; confirmação só
+ * após consultar GET /v2/cob/{txid} e ver CONCLUIDA (webhook/polling/Já
+ * paguei apenas disparam a consulta, nunca creditam pelo payload).
  * Envio Pix Efí (saque automático após aprovação manual no painel).
  * OAuth client_credentials + mTLS (certificado PEM em base64 via env) em
  * todas as requisições, inclusive na de token. PUT /v2/gn/pix/{idEnvio} é
@@ -16,6 +21,9 @@ class EfiService {
     this.payerKey = String(env.EFI_PAYER_PIX_KEY || '').trim();
     this.environment = env.EFI_ENVIRONMENT || 'production';
     this.payoutsEnabled = String(env.EFI_PAYOUTS_ENABLED || 'false') === 'true';
+    // Depósito ligado por padrão quando configurado; EFI_DEPOSITS_ENABLED=false desliga.
+    this.depositsEnabled = String(env.EFI_DEPOSITS_ENABLED || 'true') !== 'false';
+    this.depositExpirySeconds = Math.min(86400, Math.max(300, Number(env.EFI_DEPOSIT_EXPIRY_SECONDS) || 3600));
     this.base = this.environment === 'homologation' || this.environment === 'sandbox'
       ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
     this.webhookUrl = env.EFI_WEBHOOK_URL || 'https://nexa-rewards.onrender.com/webhooks/efi';
@@ -129,6 +137,95 @@ class EfiService {
     return { id: data.e2eId || data.endToEndId || idEnvio, id_envio: idEnvio, status: mapStatus(data.status), raw: data };
   }
 
+
+  /** txid determinístico (26-35 alfanuméricos): mesmo depósito = mesma cobrança. */
+  static txid(depositId) { return `nexadeposito${String(depositId).padStart(20, '0')}`; }
+
+  async authed(method, pathname, body = null) {
+    const call = token => this.request(pathname, { method,
+      headers: { Authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : null });
+    let res = await call(await this.accessToken());
+    if (res.status === 401) { this._token = null; res = await call(await this.accessToken()); }
+    return res;
+  }
+  assertDeposits() {
+    if (!this.depositsEnabled || !this.configured) {
+      throw Object.assign(new Error('Depósito Pix Efí não habilitado/configurado (credenciais, certificado e EFI_PAYER_PIX_KEY); nenhuma cobrança foi gerada.'),
+        { code: 'EFI_DEPOSITS_NOT_ENABLED' });
+    }
+  }
+
+  /**
+   * Cobrança Pix de depósito: PUT /v2/cob/{txid} na chave recebedora
+   * (EFI_PAYER_PIX_KEY) + QR/copia-e-cola em GET /v2/loc/{id}/qrcode.
+   * Exige escopos cob.write/cob.read na aplicação Efí.
+   */
+  async createPixCharge({ depositId, amountCents }) {
+    this.assertDeposits();
+    const amount = Number(amountCents);
+    if (!depositId || !Number.isInteger(amount) || amount < 1000) {
+      throw Object.assign(new Error('Depósito mínimo de R$ 10,00'), { code: 'EFI_DEPOSIT_INVALID' });
+    }
+    const txid = EfiService.txid(depositId);
+    // Webhook na chave recebedora p/ notificação de Pix recebido; se falhar,
+    // polling/Já paguei confirmam do mesmo jeito — não bloqueia a cobrança.
+    try { await this.ensureWebhook(); } catch { /* confirmação por consulta */ }
+    let res;
+    try {
+      res = await this.authed('PUT', `/v2/cob/${txid}`, {
+        calendario: { expiracao: this.depositExpirySeconds },
+        valor: { original: (amount / 100).toFixed(2) },
+        chave: this.payerKey,
+        solicitacaoPagador: `Depósito NEXA Rewards #${depositId}`,
+        infoAdicionais: [{ nome: 'deposit_id', valor: String(depositId) }]
+      });
+    } catch (e) {
+      if (e.code) throw e;
+      throw Object.assign(new Error(`Cobrança Pix Efí não confirmada (${e.message}); nenhum valor foi cobrado.`),
+        { code: 'EFI_CHARGE_REQUEST_FAILED' });
+    }
+    if (res.status >= 300) {
+      const detail = res.data?.mensagem || res.data?.message || res.data?.nome || '';
+      throw Object.assign(new Error(`Efí recusou a cobrança Pix (HTTP ${res.status}${detail ? `: ${detail}` : ''}); confira os escopos cob.write/cob.read da aplicação. Nenhum valor foi cobrado.`),
+        { code: 'EFI_CHARGE_REJECTED', status: res.status });
+    }
+    const cob = res.data || {};
+    let qrCode = cob.pixCopiaECola || null, qrBase64 = null;
+    const locId = cob.loc?.id;
+    if (locId) {
+      try {
+        const qr = await this.authed('GET', `/v2/loc/${encodeURIComponent(locId)}/qrcode`);
+        if (qr.status < 300) {
+          qrCode = qr.data?.qrcode || qrCode;
+          qrBase64 = String(qr.data?.imagemQrcode || '').replace(/^data:image\/png;base64,/, '') || null;
+        }
+      } catch { /* sem imagem: copia-e-cola da cobrança ainda serve */ }
+    }
+    return { id: txid, txid, status: String(cob.status || 'ATIVA').toLowerCase(),
+      qr_code: qrCode, qr_code_base64: qrBase64, ticket_url: null, raw: cob };
+  }
+
+  /** Consulta a cobrança: CONCLUIDA -> approved (único status que credita). */
+  async getPixCharge(txid) {
+    this.assertDeposits();
+    if (!/^[A-Za-z0-9]{26,35}$/.test(String(txid || ''))) {
+      throw Object.assign(new Error('txid Efí inválido'), { code: 'EFI_TXID_INVALID' });
+    }
+    const res = await this.authed('GET', `/v2/cob/${txid}`);
+    if (res.status === 404) return { id: txid, txid, status: 'not_found', amount_cents: null, raw: res.data || {} };
+    if (res.status >= 300) {
+      const detail = res.data?.mensagem || res.data?.message || res.data?.nome || '';
+      throw Object.assign(new Error(`Efí recusou a consulta da cobrança Pix (HTTP ${res.status}${detail ? `: ${detail}` : ''}).`),
+        { code: 'EFI_CHARGE_QUERY_FAILED', status: res.status });
+    }
+    const cob = res.data || {};
+    const pix = Array.isArray(cob.pix) ? cob.pix[0] : null;
+    const paid = pix?.valor ?? cob.valor?.original;
+    return { id: txid, txid,
+      status: String(cob.status || '').toUpperCase() === 'CONCLUIDA' ? 'approved' : String(cob.status || 'ativa').toLowerCase(),
+      amount_cents: paid != null ? Math.round(Number(paid) * 100) : null, raw: cob };
+  }
+
   async createPayout(withdrawal = null) {
     if (!this.payoutsEnabled || !this.configured) {
       throw Object.assign(new Error('Envio Pix Efí não habilitado/configurado (EFI_PAYOUTS_ENABLED, credenciais, certificado e EFI_PAYER_PIX_KEY); saque permanece para pagamento manual após aprovação.'),
@@ -186,4 +283,27 @@ function mapStatus(s) {
   if (['NAO_REALIZADO', 'NÃO_REALIZADO', 'REJEITADO', 'DEVOLVIDO'].includes(v)) return 'error';
   return 'processing'; // EM_PROCESSAMENTO ou desconhecido: nunca marca pago
 }
-module.exports = { EfiService };
+/**
+ * Webhook Pix Efí: o payload NÃO credita nada. Para cada txid notificado,
+ * consulta a cobrança na API (credenciais nossas) e só credita se estiver
+ * CONCLUIDA com valor batendo — confirmDeposit é idempotente.
+ */
+async function processEfiWebhook({ domain, efi, body }) {
+  const items = Array.isArray(body?.pix) ? body.pix : [];
+  const results = [];
+  for (const item of items.slice(0, 20)) {
+    const txid = String(item?.txid || '');
+    if (!/^[A-Za-z0-9]{26,35}$/.test(txid)) continue;
+    const dep = domain.db.prepare('SELECT * FROM deposits WHERE provider_payment_id=?').get(txid);
+    if (!dep || dep.provider !== 'efi') { results.push({ txid, status: 'deposit_not_found' }); continue; }
+    try {
+      const cob = await efi.getPixCharge(txid);
+      if (cob.status !== 'approved') { results.push({ txid, status: cob.status }); continue; }
+      const r = domain.confirmDepositByProviderPayment(txid, cob.amount_cents,
+        { externalReference: `deposit:${dep.id}`, currency: 'BRL', paymentMethodId: 'pix' });
+      results.push({ txid, status: r.status });
+    } catch { results.push({ txid, status: 'query_failed' }); } // polling confirma depois
+  }
+  return { ok: true, results };
+}
+module.exports = { EfiService, processEfiWebhook };

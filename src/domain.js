@@ -496,13 +496,13 @@ class Domain {
   }
   allPendingDeposits() { return this.db.prepare("SELECT * FROM deposits WHERE status='pending' AND provider_payment_id IS NOT NULL AND created_at>=datetime('now','-2 days') ORDER BY id DESC LIMIT 50").all(); }
   pendingDeposits(userId) { return this.db.prepare("SELECT * FROM deposits WHERE user_id=? AND status='pending' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 10").all(userId); }
-  attachDepositProvider(id, providerPaymentId, qrCode, qrBase64, ticketUrl) {
+  attachDepositProvider(id, providerPaymentId, qrCode, qrBase64, ticketUrl, provider = null) {
     const d = this.db.prepare('SELECT * FROM deposits WHERE id=?').get(id);
     if (!d) throw new Error('Depósito não encontrado');
     if (d.status === 'paid') throw new Error('Depósito já pago; não pode ser reaberto');
     if (d.provider_payment_id && d.provider_payment_id !== String(providerPaymentId)) throw new Error('Depósito já vinculado a outro pagamento');
-    this.db.prepare("UPDATE deposits SET status='pending',provider_payment_id=?,qr_code=?,qr_code_base64=?,ticket_url=? WHERE id=?")
-      .run(String(providerPaymentId), qrCode || null, qrBase64 || null, ticketUrl || null, id);
+    this.db.prepare("UPDATE deposits SET status='pending',provider=COALESCE(?,provider),provider_payment_id=?,qr_code=?,qr_code_base64=?,ticket_url=? WHERE id=?")
+      .run(provider || null, String(providerPaymentId), qrCode || null, qrBase64 || null, ticketUrl || null, id);
     return this.db.prepare('SELECT * FROM deposits WHERE id=?').get(id);
   }
   failDeposit(id) { this.db.prepare("UPDATE deposits SET status='provider_error' WHERE id=? AND status<>'paid'").run(id); }
