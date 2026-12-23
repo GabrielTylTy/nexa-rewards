@@ -30,7 +30,9 @@ function showLogin(){$('login').classList.remove('hidden');$('app').classList.ad
 function table(id,head,rows,empty){
   const el=$(id);const wrap=el.closest('.tablewrap');
   const sl=wrap?wrap.scrollLeft:0,st=wrap?wrap.scrollTop:0;
-  el.innerHTML=head+(rows.length?rows.join(''):`<tr><td colspan="9" class="note">${empty||'Nenhum registro.'}</td></tr>`);
+  const html=head+(rows.length?rows.join(''):`<tr><td colspan="9" class="note">${empty||'Nenhum registro.'}</td></tr>`);
+  if(el._lastHtml===html)return; // refresh 5s sem churn de DOM quando nada mudou
+  el._lastHtml=html;el.innerHTML=html;
   if(wrap){wrap.scrollLeft=sl;wrap.scrollTop=st}
 }
 async function load(force){
@@ -42,7 +44,8 @@ async function load(force){
     loggedIn=true;
     $('login').classList.add('hidden');$('app').classList.remove('hidden');$('logout').classList.remove('hidden');
     const cards=[['Usuários',d.users],['Indicações válidas',d.valid_referrals],['Aguardando orçamento',d.pending_budget],['Orçamento disponível',brl(d.campaign_available_cents)],['Recompensas',brl(d.rewards_cents)],['Depósitos confirmados',brl(d.deposits_cents)],['Saques pendentes',d.withdrawals_pending],['Níveis pendentes',d.level_requests_pending],['Saques pagos',brl(d.withdrawals_paid_cents)],['Missões ativas',d.missions_active],['No grupo oficial',d.group?.members??0],['Fora do grupo',d.group?.non_members??0],['Alertas antifraude',d.fraud_open],['Receita pendente',d.receita_check_pending??0],['Receita divergente',d.receita_check_divergent??0]];
-    $('stats').innerHTML=cards.map(([k,v])=>`<div class="stat"><span>${k}</span><b>${esc(v)}</b></div>`).join('');
+    const statsHtml=cards.map(([k,v])=>`<div class="stat"><span>${k}</span><b>${esc(v)}</b></div>`).join('');
+    if($('stats')._lastHtml!==statsHtml){$('stats')._lastHtml=statsHtml;$('stats').innerHTML=statsHtml}
     for(const k of SETTINGS)if($(k)&&document.activeElement!==$(k)&&!$(k).dataset.dirty)$(k).value=d.settings[k]??'';
     // allSettled: uma seção com erro não congela as outras nem some com o painel.
     const jobs=[loadWithdrawals(),loadUsers(),loadReferrals(),loadLevels(),loadGroup(),loadMissions(),loadFraudAudit()];
@@ -88,7 +91,7 @@ async function approvePay(id){
   if(!confirm('Aprovar o saque #'+id+' e iniciar o pagamento (se o payout estiver habilitado)?'))return;
   try{
     const r=await api(`/api/admin/withdrawals/${id}/approve-pay`,{method:'POST',body:JSON.stringify({note:''})});
-    alert(r.payout?.limitation?`Aprovado, mas payout não iniciado: ${r.payout.limitation}`:`Status: ${r.withdrawal.status}`);
+    alert(r.payout?.limitation?`Aprovado, mas payout não iniciado: ${r.payout.limitation}`:r.withdrawal.status==='payment_processing'?'Aprovado e em processamento no banco (Efí). O bot avisa o usuário quando creditar.':r.withdrawal.status==='paid'?'Saque pago e creditado.':`Status: ${r.withdrawal.status}`);
   }finally{load(true)}
 }
 async function decide(id,decision){

@@ -1,7 +1,7 @@
 <!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NEXA Rewards — Admin</title><meta name="theme-color" content="#0b1020"><link rel="icon" href="data:,"><link rel="stylesheet" href="/admin.css"></head>
 <body>
-<header><div><h1>NEXA Rewards</h1><p>Painel administrativo • saque 100% manual • níveis com aprovação manual • recompensa só com orçamento reservado</p></div>
+<header><div><h1>NEXA Rewards</h1><p>Painel administrativo • saque com aprovação manual e pagamento automático via Efí • níveis com aprovação manual • recompensa só com orçamento reservado</p></div>
 <button type="button" id="logout" class="ghost hidden">Sair</button></header>
 <main>
 <section id="login" class="card narrow"><h2>Entrar</h2><p>Senha definida em <code>ADMIN_PASSWORD</code>.</p>
@@ -36,7 +36,7 @@
 <section class="card" id="levels"><h2>Aprovação de níveis</h2><div class="tablewrap"><table id="levelRequests"></table></div></section>
 
 <section class="card" id="withdrawalsCard"><h2>Saques — análise manual obrigatória</h2>
-<p class="note">“Aprovar e Pagar” aprova e só inicia payout se o Mercado Pago Payouts estiver realmente habilitado/configurado. Sem isso, fica aprovado aguardando pagamento manual — nunca é marcado pago sem confirmação.</p>
+<p class="note">“Aprovar e Pagar” aprova (conferência Receita obrigatória) e envia o Pix automaticamente via Efí. Em processamento, o bot confere a cada poucos segundos e avisa o usuário quando creditar — nunca é marcado pago sem confirmação do banco.</p>
 <div class="tablewrap"><table id="withdrawals"></table></div></section>
 
 <section class="card" id="usersCard"><h2>Usuários</h2><label for="search">Buscar usuário</label><input id="search" type="search" autocomplete="off" placeholder="Buscar nome, @usuário, Telegram ID ou final do CPF">
