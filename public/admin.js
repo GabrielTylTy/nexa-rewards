@@ -2,11 +2,11 @@ const $=id=>document.getElementById(id);const brl=c=>(Number(c||0)/100).toLocale
 const esc=s=>String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 async function api(path,opts={}){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d}
 const SETTINGS=['reward_cents','campaign_budget_cents','min_withdraw_cents','max_withdraw_cents','max_credit_entry_cents','withdraw_fee_bps','retention_hours','channel_id','group_name','group_id','group_link','support_username'];
-async function load(){try{const d=await api('/api/admin/dashboard');$('login').classList.add('hidden');$('app').classList.remove('hidden');$('logout').classList.remove('hidden');
+let loading=false;async function load(){if(loading)return;loading=true;try{const d=await api('/api/admin/dashboard');$('login').classList.add('hidden');$('app').classList.remove('hidden');$('logout').classList.remove('hidden');
 const cards=[['Usuários',d.users],['Indicações válidas',d.valid_referrals],['Aguardando orçamento',d.pending_budget],['Orçamento disponível',brl(d.campaign_available_cents)],['Recompensas',brl(d.rewards_cents)],['Depósitos confirmados',brl(d.deposits_cents)],['Saques pendentes',d.withdrawals_pending],['Níveis pendentes',d.level_requests_pending],['Saques pagos',brl(d.withdrawals_paid_cents)],['Missões ativas',d.missions_active],['No grupo oficial',d.group?.members??0],['Fora do grupo',d.group?.non_members??0],['Alertas antifraude',d.fraud_open]];
 $('stats').innerHTML=cards.map(([k,v])=>`<div class="stat"><span>${k}</span><b>${v}</b></div>`).join('');
-for(const k of SETTINGS)if($(k))$(k).value=d.settings[k]||'';
-await Promise.all([loadWithdrawals(),loadUsers(),loadReferrals(),loadLevels(),loadGroup(),loadMissions(),loadFraudAudit()]);}catch(e){$('login').classList.remove('hidden')}}
+for(const k of SETTINGS)if($(k)&&document.activeElement!==$(k)&&!$(k).dataset.dirty)$(k).value=d.settings[k]||'';
+await Promise.all([loadWithdrawals(),loadUsers(),loadReferrals(),loadLevels(),loadGroup(),loadMissions(),loadFraudAudit()]);}catch(e){$('login').classList.remove('hidden')}finally{loading=false}}
 async function loadLevels(){const rows=await api('/api/admin/levels');
 $('levelRequests').innerHTML='<tr><th>#</th><th>Usuário</th><th>Evolução</th><th>Válidas/risco</th><th>Status</th><th>Ações</th></tr>'+rows.map(r=>`<tr><td>${r.id}</td><td>${esc(r.first_name||'')} ${r.username?'@'+esc(r.username):''}<br><small>${esc(r.telegram_id)}</small></td><td>${esc(r.from_level)} → <b>${esc(r.to_level)}</b></td><td>${r.valid_referrals} válidas • risco ${r.risk_score} • ${r.open_alerts} alertas</td><td><span class="badge">${esc(r.status)}</span></td><td>${['pending','review'].includes(r.status)?`<button onclick="levelDecide(${r.id},'approve')">Aprovar</button><button class="secondary" onclick="levelDecide(${r.id},'review')">Revisão</button><button class="danger" onclick="levelDecide(${r.id},'reject')">Rejeitar</button>`:''}</td></tr>`).join('')}
 window.completeMission=async id=>{const user_id=prompt('ID interno do usuário (veja em Usuários/perfil):','');if(!user_id)return;await api(`/api/admin/missions/${id}/complete`,{method:'POST',body:JSON.stringify({user_id:Number(user_id)})});load()};
@@ -45,13 +45,14 @@ $('audit').innerHTML='<tr><th>#</th><th>Ação</th><th>Entidade</th><th>Detalhe<
 $('notifications').innerHTML='<tr><th>#</th><th>Usuário</th><th>Tipo</th><th>Status</th><th>Texto</th></tr>'+notifs.slice(0,50).map(n=>`<tr><td>${n.id}</td><td>${n.username?'@'+esc(n.username):''}</td><td>${esc(n.type)}</td><td>${esc(n.status)}</td><td>${esc(n.text)}</td></tr>`).join('')}
 $('loginBtn').onclick=async()=>{try{await api('/api/admin/login',{method:'POST',body:JSON.stringify({password:$('password').value})});load()}catch(e){$('loginError').textContent=e.message}};
 $('logout').onclick=async()=>{await api('/api/admin/logout',{method:'POST',body:'{}'});location.reload()};
-$('saveSettings').onclick=async()=>{const body={};for(const k of SETTINGS)body[k]=$(k).value;
+for(const k of SETTINGS)if($(k))$(k).oninput=()=>$(k).dataset.dirty='1';
+$('saveSettings').onclick=async()=>{const body={};for(const k of SETTINGS){body[k]=$(k).value;delete $(k).dataset.dirty}
 const r=await api('/api/admin/settings',{method:'POST',body:JSON.stringify(body)});alert(`Salvo. Indicações liberadas com orçamento: ${r.released}`);load()};
 $('addMission').onclick=async()=>{await api('/api/admin/missions',{method:'POST',body:JSON.stringify({title:$('mission_title').value,description:$('mission_desc').value,level:$('mission_level').value,reward_cents:Number($('mission_reward').value),goal_target:Number($('mission_target').value),goal_type:$('mission_goal').value,period:$('mission_period').value})});load()};
 $('addCampaign').onclick=async()=>{await api('/api/admin/campaigns',{method:'POST',body:JSON.stringify({title:$('campaign_title').value,budget_cents:Number($('campaign_budget').value),description:$('campaign_desc').value})});load()};
 $('testGroup').onclick=async()=>{const r=await api('/api/admin/group/test',{method:'POST',body:'{}'});alert(r.test?.ok?`Grupo OK: ${r.test.title||''} (${r.test.type||''})`:`Grupo não confirmado: ${r.test?.error||'erro'}`);load()};
 $('search').oninput=()=>loadUsers();load();setInterval(load,5000);
 
-window.adjustBalance=async(id,sign)=>{const v=prompt(sign>0?'Valor para adicionar (R$)':'Valor para retirar (R$)');if(!v)return;const cents=Math.round(Number(v.replace(',','.'))*100)*sign;await api(`/api/admin/users/${id}/balance`,{method:'POST',body:JSON.stringify({amount_cents:cents})});load()};
+window.adjustBalance=async(id,sign)=>{const v=prompt(sign>0?'Valor para adicionar (R$)':'Valor para retirar (R$)');if(!v)return;let t=v.trim().replace(/^R\$\s*/i,'');if(t.includes(','))t=t.replace(/\./g,'').replace(',','.');const cents=Math.round(Number(t)*100)*sign;if(!cents){alert('Valor inválido');return}try{await api(`/api/admin/users/${id}/balance`,{method:'POST',body:JSON.stringify({amount_cents:cents})});load()}catch(e){alert(e.message)}};
 
-window.addReferral=async id=>{await api(`/api/admin/users/${id}/referral`,{method:'POST',body:'{}'});load()};
+window.addReferral=async id=>{try{const r=await api(`/api/admin/users/${id}/referral`,{method:'POST',body:'{}'});if(r.status!=='validated')alert('Indicação registrada: '+r.status+' (orçamento/limite do nível)');load()}catch(e){alert(e.message)}};
