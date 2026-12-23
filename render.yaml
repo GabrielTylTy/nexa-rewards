@@ -44,8 +44,12 @@ services:
         value: "5"
       - key: RETENTION_HOURS
         value: "24"
+      - key: WITHDRAW_FEE_BPS
+        value: "2500"
 
       - key: TELEGRAM_GROUP_LINK
         value: https://t.me/+d72JYSgXOWpiNGZh
       - key: TELEGRAM_GROUP_ID
         sync: false
+      - key: TELEGRAM_GROUP_NAME
+        value: Grupo oficial
