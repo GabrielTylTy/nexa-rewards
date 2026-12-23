@@ -410,6 +410,7 @@ class Domain {
       settings: this.settings()
     };
   }
+  adjustBalance(userId, amountCents) { const amt=Math.trunc(Number(amountCents)); if(!amt) throw new Error('Valor inválido'); const w=this.wallet(userId); if(w.available_cents+amt<0) throw new Error('Saldo insuficiente'); this.db.prepare('UPDATE wallets SET available_cents=available_cents+? WHERE user_id=?').run(amt,userId); this.ledger(userId,'admin_adjustment','available',amt,'admin',null,`admin:${userId}:${Date.now()}`,'Ajuste manual do admin'); this.notify(userId,'balance_adjusted',`Saldo atualizado pelo admin: ${brl(this.wallet(userId).available_cents)} disponível.`); return this.wallet(userId); }
   adminUsers(q = '') {
     const like = `%${q}%`;
     return this.db.prepare(`SELECT u.id,u.telegram_id,u.username,u.first_name,u.last_name,u.language_code,u.level,u.referral_code,u.status,u.cpf_last4,u.pix_key,u.risk_score,u.verified_at,u.created_at,u.last_activity_at,u.group_member_status,u.group_last_checked_at,

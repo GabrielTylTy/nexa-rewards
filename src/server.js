@@ -81,6 +81,8 @@ function createApp(env = process.env) {
           bot.notify(user.telegram_id, `🏦 Atualização do saque #${w.id}: ${w.status}. Qualquer informação ou dúvida, só falar com o suporte.`).catch(() => {});
           return json(res, 200, w);
         }
+        m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/balance$/);
+        if (req.method === 'POST' && m) { const b = await readBody(req); return json(res, 200, domain.adjustBalance(Number(m[1]), b.amount_cents)); }
         m = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/status$/);
         if (req.method === 'POST' && m) {
           const { status, note } = await readBody(req);
