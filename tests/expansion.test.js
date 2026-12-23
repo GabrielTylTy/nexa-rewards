@@ -83,7 +83,7 @@ test('seed idempotente das 20 missões por nível, critérios e campanha manual'
   assert.equal(byKey['default:bronze:1'].goal_type, 'deposit'); // opcional
   domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
   assert.equal(domain.claimMission(a.id, byKey['default:bronze:2'].id).status, 'completed');
-  domain.recordEvent(a.id, 'profile'); domain.recordEvent(a.id, 'wallet'); domain.recordEvent(a.id, 'referrals');
+  domain.recordGroupCheck(a.id, { groupId: '-1001', status: 'member', isMember: true }); domain.recordEvent(a.id, 'referrals');
   assert.equal(domain.claimMission(a.id, byKey['default:bronze:3'].id).status, 'completed');
   assert.equal(domain.claimMission(a.id, byKey['default:bronze:4'].id).status, 'completed');
   assert.throws(() => domain.claimMission(a.id, byKey['default:prata:2'].id), /nível Prata/);
