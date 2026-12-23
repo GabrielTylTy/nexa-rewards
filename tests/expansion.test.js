@@ -51,7 +51,7 @@ test('sem loja/e-commerce e faixas de saque por nível aprovado', () => {
   const { domain } = setup();
   const a = domain.registerUser({ telegramId: '1', username: 'ana' }).user;
   addReferrals(domain, a, 5, 100);
-  domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  domain.verifyIdentity(a.id, '529.982.247-25', '52998224725');
   assert.equal(domain.withdrawalAllowance(a.id).limit_cents, 250);
   const w = domain.requestWithdrawal(a.id, 250);
   assert.equal(w.fee_cents, 63); assert.equal(w.net_amount_cents, 187);
@@ -81,7 +81,7 @@ test('seed idempotente das 20 missões por nível, critérios e campanha manual'
   const a = domain.registerUser({ telegramId: '1' }).user;
   const byKey = Object.fromEntries(domain.listMissions(a.id).map(m => [m.seed_key, m]));
   assert.equal(byKey['default:bronze:1'].goal_type, 'deposit'); // opcional
-  domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  domain.verifyIdentity(a.id, '529.982.247-25', '52998224725');
   assert.throws(() => domain.claimMission(a.id, byKey['default:bronze:2'].id), /depósito de R\$ 10/);
   const dep0 = domain.createDeposit(a.id, 1000); domain.attachDepositProvider(dep0.id, 'dep-mission'); domain.confirmDepositByProviderPayment('dep-mission', 1000);
   assert.equal(domain.claimMission(a.id, byKey['default:bronze:1'].id).status, 'completed');
@@ -141,7 +141,7 @@ test('HTTP: login, seções admin e Aprovar e Pagar sem payouts não marca pago'
   const { domain } = app;
   const a = domain.registerUser({ telegramId: '1', username: 'ana' }).user;
   addReferrals(domain, a, 5, 100);
-  domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  domain.verifyIdentity(a.id, '529.982.247-25', '52998224725');
   const w = domain.requestWithdrawal(a.id, 250);
   await new Promise(r => app.server.listen(0, r));
   const base = `http://127.0.0.1:${app.server.address().port}`;

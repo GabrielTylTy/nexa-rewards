@@ -62,7 +62,7 @@ test('saque é sempre manual, sem taxa de liberação; recusar devolve, aprovar 
   const { domain } = setup({ CAMPAIGN_BUDGET_CENTS: '250' });
   const { a, b } = referredPair(domain);
   domain.validateChannelMembership(b.id, true);
-  domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  domain.verifyIdentity(a.id, '529.982.247-25', '52998224725');
   const w = domain.requestWithdrawal(a.id, 250);
   assert.equal(w.status, 'pending_manual');
   assert.equal(domain.wallet(a.id).available_cents, 0);
@@ -111,7 +111,7 @@ test('regra inicial: R$ 0,50, primeiro saque após 5, taxa 25% e faixa Bronze de
     const u = domain.registerUser({ telegramId: String(200 + i), referralCode: a.referral_code }).user;
     assert.equal(domain.validateChannelMembership(u.id, true).reward_cents, 50);
   }
-  domain.verifyIdentity(a.id, '529.982.247-25', 'ana@example.com');
+  domain.verifyIdentity(a.id, '529.982.247-25', '52998224725');
   assert.equal(domain.wallet(a.id).available_cents, 250);
   assert.throws(() => domain.requestWithdrawal(a.id, 300), /Teto de saque/);
   const w = domain.requestWithdrawal(a.id, 250);
