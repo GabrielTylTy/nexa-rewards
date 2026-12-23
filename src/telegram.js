@@ -13,8 +13,8 @@ function parseAmountCents(text) {
 const TERMS = `Regras claras: a recompensa por indicação válida depende de orçamento de campanha reservado e das validações antifraude. Não há ganho garantido. Depósito fica em saldo separado e não financia recompensas. Todo saque exige grupo oficial, passa por aprovação manual, tem taxa de 25% informada antes da solicitação e respeita as faixas por nível aprovado (R$ 2,50 por nível, bruto pago+pendente). Saldo não é apagado por limite ou saída do grupo. Qualquer informação ou dúvida, só falar com o suporte.`;
 
 class TelegramBot {
-  constructor({ domain, mp, env = process.env, fetchFn = globalThis.fetch }) {
-    this.domain = domain; this.mp = mp; this.env = env; this.fetch = fetchFn;
+  constructor({ domain, mp, efi = null, env = process.env, fetchFn = globalThis.fetch }) {
+    this.domain = domain; this.mp = mp; this.efi = efi; this.env = env; this.fetch = fetchFn;
     this.token = env.TELEGRAM_BOT_TOKEN || '';
     this.surrogateHelper = env.TELEGRAM_SURROGATE_HELPER || '';
     this.username = (env.TELEGRAM_BOT_USERNAME || 'SeuBot').replace(/^@/, '');
@@ -128,7 +128,15 @@ Conta verificada: ${u.verified_at ? 'sim' : 'não'}${u.verified_at ? `\nConferê
 Grupo oficial: ${esc(u.group_member_status || 'ainda não verificado')}
 Cadastro: ${u.created_at}`;
   }
-  async syncDeposits(userId) { if (!this.mp?.configured) return; for (const d of this.domain.pendingDeposits(userId)) { try { const pay = await this.mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') this.domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } }
+  // Depósito novo é Efí; pendente antigo do Mercado Pago ainda confirma
+  // pela rota legada p/ ninguém perder Pix já pago na troca.
+  async syncDeposits(userId) { for (const d of this.domain.pendingDeposits(userId)) { try {
+    if (d.provider === 'efi') { if (!this.efi?.configured || !this.efi.depositsEnabled) continue;
+      const cob = await this.efi.getPixCharge(d.provider_payment_id);
+      if (cob.status === 'approved') this.domain.confirmDepositByProviderPayment(d.provider_payment_id, cob.amount_cents, { externalReference: `deposit:${d.id}`, currency: 'BRL', paymentMethodId: 'pix' });
+    } else if (this.mp?.configured) { const pay = await this.mp.getPayment(d.provider_payment_id);
+      if (pay.status === 'approved') this.domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); }
+  } catch {} } }
   // Anti-spam: ações caras (API Telegram/MP, escrita no banco) têm cooldown
   // por usuário; mapas com TTL não crescem sem limite.
   throttled(userId, action, ms) {
@@ -277,15 +285,15 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
         const amount = parseAmountCents(text); if (!Number.isInteger(amount) || amount <= 0) throw new Error('Valor inválido. Digite ex.: 10 ou 10,50');
         const deposit = this.domain.createDeposit(user.id, amount);
         this.states.delete(key);
-        if (!this.mp.configured) {
-          return reply( `Depósito #${deposit.id} registrado, mas o Mercado Pago ainda não está configurado. Nenhuma cobrança foi gerada e nenhum pagamento foi simulado. Qualquer informação ou dúvida, só falar com o suporte.`, { reply_markup: this.menu() });
+        if (!this.efi?.configured || !this.efi.depositsEnabled) {
+          return reply( `Depósito #${deposit.id} registrado, mas o Pix da Efí ainda não está configurado. Nenhuma cobrança foi gerada e nenhum pagamento foi simulado. Qualquer informação ou dúvida, só falar com o suporte.`, { reply_markup: this.menu() });
         }
         let payment;
-        try { payment = await this.mp.createPixPayment({ depositId: deposit.id, amountCents: amount }); }
+        try { payment = await this.efi.createPixCharge({ depositId: deposit.id, amountCents: amount }); }
         catch (e) { this.domain.failDeposit(deposit.id); throw new Error('Não consegui gerar o Pix agora. Tente novamente em instantes; nenhum valor foi cobrado.'); }
-        if (!payment.qr_code) { this.domain.failDeposit(deposit.id); throw new Error('O Mercado Pago não retornou o código Pix. Tente novamente; nenhum valor foi cobrado.'); }
-        this.domain.attachDepositProvider(deposit.id, payment.id, payment.qr_code, payment.qr_code_base64, payment.ticket_url);
-        const caption = `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${esc(payment.qr_code)}</code>\n\nA confirmação é automática pelo Mercado Pago. Depois de pagar, toque em Já paguei para atualizar.`;
+        if (!payment.qr_code) { this.domain.failDeposit(deposit.id); throw new Error('A Efí não retornou o código Pix. Tente novamente; nenhum valor foi cobrado.'); }
+        this.domain.attachDepositProvider(deposit.id, payment.id, payment.qr_code, payment.qr_code_base64, payment.ticket_url, 'efi');
+        const caption = `💳 Pix de ${brl(amount)} gerado.\n\n<b>Copia e cola:</b>\n<code>${esc(payment.qr_code)}</code>\n\nA confirmação é automática pela Efí. Depois de pagar, toque em Já paguei para atualizar.`;
         const rows = [];
         if (payment.qr_code.length <= 256) rows.push([{ text: '📋 Copiar chave Pix', copy_text: { text: payment.qr_code } }]);
         rows.push([{ text: '✅ Já paguei', callback_data: 'paid_check' }, { text: '💼 Minha carteira', callback_data: 'wallet' }]);
@@ -351,7 +359,7 @@ Integração: ${g.integration_status === 'configured' ? 'configurada' : 'ID num�
     ]) });
     if (action === 'referrals' || action === 'invite' || action === 'link')
       return this.screen(cb, this.referralsText(user), { reply_markup: this.backKeyboard() });
-    if (action === 'paid_check') { const before=this.domain.wallet(user.id).deposit_cents; await this.syncDeposits(user.id); const after=this.domain.wallet(user.id).deposit_cents; if (after>before || (!this.domain.hasPendingDeposit(user.id) && this.domain.hasRecentPaidDeposit(user.id))) return this.screen(cb, `✅ Depósito confirmado!\n\n${this.walletText(user.id)}`, { reply_markup: this.backKeyboard() }); return this.screen(cb, '⏳ Pagamento ainda não confirmado pelo Mercado Pago. Nenhum saldo foi creditado. Se já pagou, aguarde alguns segundos e toque em Já paguei novamente.', { reply_markup: this.backKeyboard([[{ text: '✅ Já paguei', callback_data: 'paid_check' }]]) }); }
+    if (action === 'paid_check') { const before=this.domain.wallet(user.id).deposit_cents; await this.syncDeposits(user.id); const after=this.domain.wallet(user.id).deposit_cents; if (after>before || (!this.domain.hasPendingDeposit(user.id) && this.domain.hasRecentPaidDeposit(user.id))) return this.screen(cb, `✅ Depósito confirmado!\n\n${this.walletText(user.id)}`, { reply_markup: this.backKeyboard() }); return this.screen(cb, '⏳ Pagamento ainda não confirmado pela Efí. Nenhum saldo foi creditado. Se já pagou, aguarde alguns segundos e toque em Já paguei novamente.', { reply_markup: this.backKeyboard([[{ text: '✅ Já paguei', callback_data: 'paid_check' }]]) }); }
     if (action === 'wallet' || action === 'earnings') { await this.syncDeposits(user.id); return this.screen(cb, this.walletText(user.id), { reply_markup: this.backKeyboard([
       [{ text: '💳 Depósito', callback_data: 'deposit' }, { text: '🏦 Sacar dinheiro', callback_data: 'withdraw' }],
       [{ text: '🧾 Histórico financeiro', callback_data: 'history' }]

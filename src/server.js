@@ -7,7 +7,7 @@ const { loadEnv } = require('./env'); loadEnv();
 const { openDatabaseFromEnv } = require('./db');
 const { Domain } = require('./domain');
 const { MercadoPagoService, processMercadoPagoWebhook } = require('./mercadopago');
-const { EfiService } = require('./efi');
+const { EfiService, processEfiWebhook } = require('./efi');
 const { TelegramBot, TERMS } = require('./telegram');
 
 function createApp(env = process.env) {
@@ -16,11 +16,19 @@ function createApp(env = process.env) {
   const mp = new MercadoPagoService(env);
   const efi = new EfiService(env);
   const payoutProvider = () => efi.payoutsEnabled ? efi : mp; // Efí tem prioridade p/ saque automático
-  const bot = new TelegramBot({ domain, mp, env });
+  const bot = new TelegramBot({ domain, mp, efi, env });
   domain.notifier = (telegramId, text, opts) => bot.notify(telegramId, text, opts);
   let syncing = false;
-  const syncAllDeposits = async (list) => { if (!mp.configured || syncing) return; syncing = true; try { for (const d of (list ?? domain.allPendingDeposits())) { try { const pay = await mp.getPayment(d.provider_payment_id); if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); } catch {} } } finally { syncing = false; } };
-  const syncLoop=async()=>{ try { domain.releaseMaturedRewards(); } catch {} const list=mp.configured?domain.allPendingDeposits():[]; const had=list.length>0; if(had) await syncAllDeposits(list); setTimeout(syncLoop, had?5000:20000).unref?.(); }; setTimeout(syncLoop,5000).unref?.();
+  // Depósito novo é Efí (cobrança Pix); pendente antigo do Mercado Pago
+  // confirma pela rota legada. Só credita com consulta ao provedor aprovada.
+  const syncAllDeposits = async (list) => { if (syncing) return; syncing = true; try { for (const d of (list ?? domain.allPendingDeposits())) { try {
+    if (d.provider === 'efi') { if (!efi.configured || !efi.depositsEnabled) continue;
+      const cob = await efi.getPixCharge(d.provider_payment_id);
+      if (cob.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, cob.amount_cents, { externalReference: `deposit:${d.id}`, currency: 'BRL', paymentMethodId: 'pix' });
+    } else if (mp.configured) { const pay = await mp.getPayment(d.provider_payment_id);
+      if (pay.status === 'approved') domain.confirmDepositByProviderPayment(d.provider_payment_id, Math.round(Number(pay.transaction_amount)*100), { externalReference: pay.external_reference, currency: pay.currency_id, paymentMethodId: pay.payment_method_id }); }
+  } catch {} } } finally { syncing = false; } };
+  const syncLoop=async()=>{ try { domain.releaseMaturedRewards(); } catch {} const list=(efi.configured||mp.configured)?domain.allPendingDeposits():[]; const had=list.length>0; if(had) await syncAllDeposits(list); setTimeout(syncLoop, had?5000:20000).unref?.(); }; setTimeout(syncLoop,5000).unref?.();
   // Saque Efí em payment_processing: consulta a Efí até REALIZADO, marca
   // pago e avisa o usuário no Telegram (confirmPayoutPaid notifica 1x).
   // Recusado/devolvido volta p/ pagamento manual; erro de rede mantém
@@ -110,7 +118,7 @@ function createApp(env = process.env) {
           healthCache = { at: now, dbOk };
         }
         return json(res, healthCache.dbOk ? 200 : 503, { ok: healthCache.dbOk, database: db.kind || 'sqlite', telegram_configured: bot.configured, mercadopago_configured: mp.configured,
-          payouts_enabled: mp.payoutsEnabled || efi.payoutsEnabled, efi_payouts_enabled: efi.payoutsEnabled });
+          payouts_enabled: mp.payoutsEnabled || efi.payoutsEnabled, efi_payouts_enabled: efi.payoutsEnabled, efi_configured: efi.configured, efi_deposits_enabled: efi.configured && efi.depositsEnabled });
       }
       if (req.method === 'GET' && url.pathname === '/terms') return json(res, 200, { terms: TERMS });
       if (req.method === 'POST' && url.pathname === '/webhooks/mercadopago') {
@@ -124,18 +132,20 @@ function createApp(env = process.env) {
         return json(res, result.status === 'invalid_signature' ? 401 : 200, result);
       }
       if (req.method === 'POST' && url.pathname === '/webhooks/efi') {
-        // Recebe notificações Pix da Efí (exigência p/ envio). Só aceita e
-        // confirma: nenhum crédito/pagamento é feito a partir daqui — saque
-        // só marca pago com REALIZADO confirmado na API. Corpo é descartado
-        // (sem gravar PII), com limite e rate limit iguais ao do MP.
+        // Notificações Pix da Efí (depósito recebido e exigência p/ envio).
+        // Nada é creditado/pago pelo payload: depósito só com cobrança
+        // CONCLUIDA consultada na API, saque só com REALIZADO. Sem gravar
+        // PII, com limite e rate limit iguais ao do MP.
         const ip = clientIp(req), now = Date.now();
         const hit = webhookHits.get(ip);
         if (!hit || hit.resetAt < now) { if (webhookHits.size > 5000) webhookHits.clear(); webhookHits.set(ip, { count: 1, resetAt: now + 60e3 }); }
         else if (++hit.count > 120) return json(res, 429, { error: 'Muitas requisições' });
-        await new Promise(resolve => { let bytes = 0;
-          req.on('data', c => { bytes += c.length; if (bytes > 65536) req.destroy(); });
-          req.on('end', resolve); req.on('error', resolve); req.on('close', resolve); });
+        let body = {};
+        try { body = await readBody(req, 65536); } catch { body = {}; }
         if (res.writableEnded || res.destroyed) return;
+        // Payload não credita: processEfiWebhook consulta a cobrança na API
+        // e só credita CONCLUIDA com valor batendo. Polling é o fallback.
+        if (efi.configured && efi.depositsEnabled) processEfiWebhook({ domain, efi, body }).catch(() => {});
         syncProcessingWithdrawals().catch(() => {}); // banco creditou: confere e avisa já, sem esperar o polling
         return json(res, 200, { ok: true });
       }
@@ -293,7 +303,7 @@ function createApp(env = process.env) {
     }
   });
   server.headersTimeout = 15000; server.requestTimeout = 60000; server.keepAliveTimeout = 5000;
-  return { server, db, domain, mp, efi, bot, syncProcessingWithdrawals };
+  return { server, db, domain, mp, efi, bot, syncProcessingWithdrawals, syncAllDeposits };
 }
 
 if (require.main === module) {
